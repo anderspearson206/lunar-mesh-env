@@ -1,36 +1,31 @@
 """
 Nav-only RL env with epidemic communication.
 
-The RL policy controls 9-way movement (action[0]) only.
-All packet delivery is handled automatically by epidemic routing —
-the comm action (action[1]) is fixed to hold (0) every step.
+The RL policy controls 9-way movement only. Packet delivery is handled
+automatically by epidemic routing; the RL action never triggers a manual
+send — every comm flag is held at 0 every step.
 
-Inherits from LunarRoverMeshLozanoRLNavEnv to reuse:
-  - heuristic_move_action / _compute_move_mask
-  - _handle_communication_step (comm=0 → no-op; epidemic fires after)
-  - packet generation, DTN buffer, reward structure
-
-Observation space vs parent:
-  - action_mask shrunk from (9 + max_nodes,) to (9,)
-  - graph_adj, graph_node_features, buffer_usage, other_agent_connectivity dropped
-  - move_history re-encoded as (dx,dy) displacement vectors (shape HISTORY_LEN*2)
-    so the MLP can directly detect oscillation (zero net displacement pattern)
-  - terrain_slopes(8,) added: normalised height delta in each of 8 move directions,
-    giving one-step terrain look-ahead beyond the binary move mask
+Observation (compact, no spatial maps):
+  - action_mask(9,): move mask only
+  - move_history: (dx,dy) displacement vectors (HISTORY_LEN*2)
+  - goal_dist(1,): distance to goal, normalised by map diagonal
+  - goal_vector(2,), position(2,)
+  - other_agent_connectivity: disabled — testing a single-agent setup where
+    it's degenerate (always-0 self slot + BS slot, no real multi-agent info)
 """
 
 import functools
 import numpy as np
 from gymnasium import spaces
 
-from .marl_env_lozano_rl_nav import LunarRoverMeshLozanoRLNavEnv
+from .marl_env import LunarRoverMeshEnv
 
-# Action index → unit displacement.  Matches _handle_movement_step direction mapping.
+# Action index → unit displacement. Matches _handle_movement_step direction mapping.
 _ACTION_DX = np.array([0, 0, 0, -1, 1, 0.707, -0.707, 0.707, -0.707], dtype=np.float32)
 _ACTION_DY = np.array([0, 1, -1, 0, 0, 0.707, 0.707, -0.707, -0.707], dtype=np.float32)
 
 
-class LunarRoverMeshNavOnlyEpidemicEnv(LunarRoverMeshLozanoRLNavEnv):
+class LunarRoverMeshNavOnlyEpidemicEnv(LunarRoverMeshEnv):
     """9-way RL nav; epidemic handles all packet delivery."""
 
     @functools.lru_cache(maxsize=None)
@@ -39,53 +34,44 @@ class LunarRoverMeshNavOnlyEpidemicEnv(LunarRoverMeshLozanoRLNavEnv):
 
     @functools.lru_cache(maxsize=None)
     def observation_space(self, agent):
-        base = super().observation_space(agent)
-        d = dict(base.spaces)
-        d["action_mask"] = spaces.Box(0, 1, shape=(9,), dtype=np.int8)
-        # move_history re-encoded as (dx,dy) pairs in [-1,1]; shape = HISTORY_LEN*2
-        d["move_history"] = spaces.Box(-1, 1, shape=(self.HISTORY_LEN * 2,), dtype=np.float32)
-        # terrain_slopes: normalised Δheight in each of 8 move directions (actions 1-8)
-        d["terrain_slopes"] = spaces.Box(-5, 5, shape=(8,), dtype=np.float32)
-        # goal_dist: explicit scalar distance to goal, normalised by map diagonal
-        d["goal_dist"] = spaces.Box(0, 1, shape=(1,), dtype=np.float32)
-        d.pop("graph_adj", None)
-        d.pop("graph_node_features", None)
-        d.pop("buffer_usage", None)
-        d.pop("other_agent_connectivity", None)
-        return spaces.Dict(d)
+        return spaces.Dict({
+            "action_mask":              spaces.Box(0, 1, shape=(9,), dtype=np.int8),
+            "goal_dist":                spaces.Box(0, 1, shape=(1,), dtype=np.float32),
+            "goal_vector":              spaces.Box(-256, 256, shape=(2,), dtype=np.float32),
+            "move_history":             spaces.Box(-1, 1, shape=(self.HISTORY_LEN * 2,), dtype=np.float32),
+            # "other_agent_connectivity": spaces.Box(0, 1, shape=(num_rovers + 1,), dtype=np.float32),
+            "position":                 spaces.Box(0, 256, shape=(2,), dtype=np.float32),
+        })
 
     def _get_obs(self, agent_id):
-        obs = super()._get_obs(agent_id)
-        obs["action_mask"] = obs["action_mask"][:9]
+        agent    = self.agent_map[agent_id]
+        obs_dict = agent.get_local_observation(list(self.agent_map.values()))
 
-        # Convert stored action indices → (dx,dy) displacement vectors.
-        idx = self._move_history[agent_id].astype(int)   # shape (HISTORY_LEN,)
-        dx  = _ACTION_DX[idx]                             # shape (HISTORY_LEN,)
-        dy  = _ACTION_DY[idx]                             # shape (HISTORY_LEN,)
-        obs["move_history"] = np.stack([dx, dy], axis=1).flatten()  # (HISTORY_LEN*2,)
+        move_mask = self._compute_move_mask(agent)  # (9,)
 
-        # Terrain slope in each of 8 move directions, normalised by MAX_INCLINE.
-        agent = self.agent_map[agent_id]
-        scale = self.MAX_DIST_PER_STEP
-        nx = np.clip(agent.x + _ACTION_DX[1:] * scale, 0, self.width  - 1).astype(int)
-        ny = np.clip(agent.y + _ACTION_DY[1:] * scale, 0, self.height - 1).astype(int)
-        curr_z   = self.heightmap[int(agent.y), int(agent.x)]
-        target_z = self.heightmap[ny, nx]
-        slopes   = (target_z - curr_z) / max(self.MAX_INCLINE_PER_STEP, 1e-6)
-        obs["terrain_slopes"] = np.clip(slopes, -5, 5).astype(np.float32)
+        idx = self._move_history[agent_id].astype(int)   # (HISTORY_LEN,)
+        dx  = _ACTION_DX[idx]
+        dy  = _ACTION_DY[idx]
+        move_history = np.stack([dx, dy], axis=1).flatten()  # (HISTORY_LEN*2,)
 
-        # Explicit distance to goal, normalised by map diagonal (~362 px for 256×256).
-        agent = self.agent_map[agent_id]
-        raw_dist = np.sqrt((agent.goal_x - agent.x)**2 + (agent.goal_y - agent.y)**2)
-        obs["goal_dist"] = np.array([raw_dist / 362.0], dtype=np.float32)
+        raw_dist = np.sqrt((agent.goal_x - agent.x) ** 2 + (agent.goal_y - agent.y) ** 2)
 
-        obs.pop("graph_adj", None)
-        obs.pop("graph_node_features", None)
-        obs.pop("buffer_usage", None)
-        obs.pop("other_agent_connectivity", None)
-        return obs
+        return {
+            "action_mask":              move_mask,
+            "goal_dist":                np.array([raw_dist / 362.0], dtype=np.float32),
+            "goal_vector":              np.clip(obs_dict["goal_vector"], -256.0, 256.0),
+            "move_history":             move_history,
+            # "other_agent_connectivity": np.clip(obs_dict["other_agent_connectivity"].astype(np.float32), 0.0, 1.0),
+            "position":                 np.clip(obs_dict["position"], 0.0, 256.0),
+        }
 
     def step(self, actions):
-        # Lift scalar nav actions to [nav, 0] expected by parent step()
-        full = {aid: np.array([int(a), 0]) for aid, a in actions.items()}
+        # Lift the scalar nav action into the base env's expected
+        # [nav, comm_flag_0, ..., comm_flag_N, comm_flag_BS] array, holding
+        # every comm flag at 0 (no manual send — epidemic handles delivery).
+        num_rovers = len(self.possible_agents)
+        full = {
+            aid: np.array([int(a)] + [0] * (num_rovers + 1), dtype=np.int64)
+            for aid, a in actions.items()
+        }
         return super().step(full)

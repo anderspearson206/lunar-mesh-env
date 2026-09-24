@@ -19,6 +19,7 @@ import argparse
 import os
 import sys
 import numpy as np
+import yaml
 
 import wandb
 import ray
@@ -38,20 +39,40 @@ from lunar_mesh_env.radio_model_lookup import RadioMapModelLookup
 from models.mlp_nav_only_model import TorchMLPNavOnlyModel
 
 # ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "conf", "config.yaml")
+
+
+def _load_config():
+    if not os.path.exists(_CONFIG_PATH):
+        return {}
+    with open(_CONFIG_PATH) as f:
+        return yaml.safe_load(f) or {}
+
+
+_config = _load_config()
+_training_cfg = _config.get("training", {})
+LATEST_CHECKPOINT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "conf", "latest_checkpoint.txt")
+
+# ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 DATA_ROOT = "/home/paolo/Documents/lunar-mesh-env/DATA/radio_data_2/radio_data_2"
-HM_PATH   = f"{DATA_ROOT}/hm/hm_18.npy"
+_MAP_NAME = _config.get("map_name", "hm_18")
+HM_PATH   = f"{DATA_ROOT}/hm/{_MAP_NAME}.npy"
 MAPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "radio_maps_hm_18.npy")
+                         f"radio_maps_{_MAP_NAME}.npy")
 
 # ---------------------------------------------------------------------------
 # Hyperparameters
 # ---------------------------------------------------------------------------
-NUM_AGENTS       = 3
+NUM_AGENTS       = _config.get("num_agents", 3)
 TRAIN_BATCH_SIZE = 4000
 LR               = 5e-5
-NUM_ENV_RUNNERS  = 6
+NUM_ENV_RUNNERS  = _training_cfg.get("num_env_runners", 6)
+CPUS_PER_ENV_RUNNER = _training_cfg.get("cpus_per_env_runner", 1.0)
+TRAIN_SEEDS      = _config.get("seeds", {}).get("train", [19])
 TOTAL_ITERATIONS = 100
 CHECKPOINT_FREQ  = 50
 EXPERIMENT_NAME  = "nav_only_epidemic"
@@ -69,13 +90,15 @@ def env_creator(config):
         env_width=256,
         env_height=256,
     )
+    train_seeds = config.get("seed_pool", TRAIN_SEEDS)
     raw_env = LunarRoverMeshNavOnlyEpidemicEnv(
         hm_path=config.get("hm_path", HM_PATH),
         radio_model=radio_model,
         num_agents=config.get("num_agents", NUM_AGENTS),
         packet_mode="rate",
         routing_protocol="epidemic",
-        seed=19,
+        seed=train_seeds[0],
+        seed_pool=train_seeds,
     )
     raw_env.EP_MAX_TIME = config.get("max_episode_steps", 250)
     if "packet_ttl" in config:
@@ -158,6 +181,7 @@ def build_config(obs_space, act_space, maps_path: str, extra_env_cfg: dict | Non
         )
         .env_runners(
             num_env_runners=NUM_ENV_RUNNERS,
+            num_cpus_per_env_runner=CPUS_PER_ENV_RUNNER,
             num_gpus_per_env_runner=0,
             rollout_fragment_length="auto",
             sample_timeout_s=120,
@@ -261,4 +285,11 @@ if __name__ == "__main__":
     results = tuner.fit()
     best = results.get_best_result(metric="episode_reward_mean", mode="max")
     print(f"\nBest checkpoint: {best.checkpoint}")
+
+    if best.checkpoint is not None:
+        ckpt_path = getattr(best.checkpoint, "path", None) or str(best.checkpoint)
+        with open(LATEST_CHECKPOINT_FILE, "w") as f:
+            f.write(ckpt_path)
+        print(f"Wrote latest checkpoint path to {LATEST_CHECKPOINT_FILE}")
+
     ray.shutdown()

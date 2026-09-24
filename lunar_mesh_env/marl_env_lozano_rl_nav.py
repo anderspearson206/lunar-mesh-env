@@ -89,7 +89,7 @@ class LunarRoverMeshLozanoRLNavEnv(LunarRoverMeshTouchedRewardEnv):
 
         for agent in active_agents:
             if agent.bs_connected:
-                agent.network_state["BS_0"].update(self.base_station.packets_received)
+                agent.sync_bs_knowledge(self.base_station)
         for agent in active_agents:
             for neighbor in agent.neighbors:
                 agent.merge_network_state(neighbor.network_state)
@@ -115,7 +115,10 @@ class LunarRoverMeshLozanoRLNavEnv(LunarRoverMeshTouchedRewardEnv):
 
                 if reachable:
                     pre = self.base_station.num_packets_received
-                    agent.send_packets_to_target(target, self.STEP_LENGTH, self.sim_time)
+                    sent_ids = agent.send_packets_to_target(target, self.STEP_LENGTH, self.sim_time)
+                    for pid in sent_ids:
+                        self.packet_tx_log.append(
+                            {"sender": agent_id, "target": target.id, "packet_id": pid})
                     delivered = self.base_station.num_packets_received - pre
                     if delivered > 0:
                         rewards[agent_id] += delivered * self.REWARD_PACKET_DELIVERY
@@ -136,7 +139,7 @@ class LunarRoverMeshLozanoRLNavEnv(LunarRoverMeshTouchedRewardEnv):
                 num_telemetry = int(bits_needed / PACKET_SIZE_BITS)
                 for _ in range(num_telemetry):
                     agent.generate_packet(
-                        size=PACKET_SIZE_BITS, time_to_live=5000,
+                        size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL,
                         destination="BS_0", time=self.sim_time,
                         spray_copies=spray_copies,
                     )
@@ -147,7 +150,7 @@ class LunarRoverMeshLozanoRLNavEnv(LunarRoverMeshTouchedRewardEnv):
                     space_left = dtn_state['buffer_size'] - dtn_state['payload_size']
                     for _ in range(min(num_burst, int(space_left / PACKET_SIZE_BITS))):
                         agent.generate_packet(
-                            size=PACKET_SIZE_BITS, time_to_live=5000,
+                            size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL,
                             destination="BS_0", time=self.sim_time,
                             spray_copies=spray_copies,
                         )

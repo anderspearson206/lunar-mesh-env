@@ -1,8 +1,10 @@
 # marl_env.py
 
+import os
 import numpy as np
 import functools
 import gymnasium
+import yaml
 from gymnasium import spaces
 from pettingzoo import ParallelEnv
 import matplotlib.pyplot as plt
@@ -18,10 +20,25 @@ from .marl_entities import MarlMeshDTNAgent as MeshAgent, BaseStation
 from .radio_model_nn import RadioMapModelNN
 
 
-PACKET_SIZE_BITS = 10000000
-BURST_SIZE_MBITS = 10.0       # A "science event" generates 50 Mb of data
-TELEMETRY_RATE_MBPS = 50      # Constant 0.5 Mbps background stream
-BURST_PROBABILITY = 0.0
+def _load_config():
+    """conf/config.yaml, with {} as fallback when the file is missing so
+    behavior is unchanged (all callers below supply their own defaults)."""
+    config_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "conf", "config.yaml"
+    )
+    if not os.path.exists(config_path):
+        return {}
+    with open(config_path) as f:
+        return yaml.safe_load(f) or {}
+
+
+_config = _load_config()
+_dtn_cfg = _config.get("dtn", {})
+
+PACKET_SIZE_BITS = _dtn_cfg.get("packet_size_bits", 10000000)
+BURST_SIZE_MBITS = _dtn_cfg.get("burst_size_mbits", 10.0)         # A "science event" generates 50 Mb of data
+TELEMETRY_RATE_MBPS = _dtn_cfg.get("telemetry_rate_mbps", 10.0)   # Default background data rate, in Mbps
+BURST_PROBABILITY = _dtn_cfg.get("burst_probability", 0.0)
 
 def set_seed(seed=42):
     """Sets all possible seeds for reproducibility."""
@@ -35,8 +52,8 @@ class LunarRoverMeshEnv(ParallelEnv):
         "render_fps": 4
     }
 
-    HISTORY_LEN = 4   # number of past movement actions kept in observation
-    PACKET_TTL  = 50  # steps before an undelivered packet expires
+    HISTORY_LEN = _config.get("history_len", 4)          # number of past movement actions kept in observation
+    PACKET_TTL  = _dtn_cfg.get("packet_ttl", 50)          # steps before an undelivered packet expires
 
     def __init__(self,
                  hm_path='../radio_data_2/radio_data_2/hm/hm_18.npy',
@@ -47,12 +64,13 @@ class LunarRoverMeshEnv(ParallelEnv):
                  num_goals = 1000,
                  packet_mode = 'boolean',
                  buffer_capacity_bits = 100*1024**3, # 100 GB buffer capacity
-                 data_rate_mbps = 10.0,
+                 data_rate_mbps = TELEMETRY_RATE_MBPS,
                  routing_protocol: str = 'none',
                  spray_copies: int = 4,
                  routing_bw_limit: bool = False,
-                 seed=206):
-        
+                 seed=206,
+                 seed_pool=None):
+
         self.render_mode = render_mode
         self.hm_path = hm_path
         self.radio_model = radio_model
@@ -60,6 +78,13 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.num_goals = num_goals
         self.packet_mode = packet_mode
         self.seed = seed
+        # Optional list[int]: if set, reset() draws a random seed from this
+        # pool each episode (when the caller doesn't pass an explicit seed=),
+        # instead of reusing self.seed forever. A fixed single seed makes
+        # every episode's spawn/goal sequence identical, which lets a policy
+        # memorize a fixed waypoint path instead of learning to navigate to
+        # wherever the current goal actually is.
+        self.seed_pool = seed_pool
         set_seed(self.seed)
         # Physics constants
         self.width = 256.0 
@@ -93,18 +118,18 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.MIN_DBM_THRESHOLD = -82.0 # look at get_throughput_rss() in radio_model_nn.py
         # Reward Config
         self.REWARD_PEER_LINK = 1.0 #Not used
-        self.REWARD_BS_LINK = 5.0 
+        self.REWARD_BS_LINK = 15.0
         self.TELEMETRY_RATE_MBPS = data_rate_mbps
         # The rovers know how to reach the goal (preset path)
         # but since we allow them to leave the path for comms, 
         # we need to reward them for arriving.
         self.REWARD_GOAL_ARRIVAL = 100.0
-        self.REWARD_DIST_SCALE = 5.0
+        self.REWARD_DIST_SCALE = 2.0
         self.PENALTY_FAIL = -0.1
         self.PENALTY_INVALID_MOVE = -1.0
         # Coverage reward: agents earn this per newly illuminated pixel (signal >= threshold).
         # The coverage map starts from the BS radio map so only rover-added coverage counts.
-        self.REWARD_COVERAGE_PER_PIXEL = 0.0 #0.002
+        self.REWARD_COVERAGE_PER_PIXEL = 0 #0.002
 
         # DTN config
         self.PACKET_GEN_PROB = 0.5
@@ -156,8 +181,9 @@ class LunarRoverMeshEnv(ParallelEnv):
         
         # Cache & History
         self.connections = defaultdict(set)
-        self.custom_links = {} 
+        self.custom_links = {}
         self.all_visible_links = []
+        self.packet_tx_log = []
         self.sim_time = 0
         self.agent_goals_completed = {aid: 0 for aid in self.possible_agents}
         self.mission_done = {aid: False for aid in self.possible_agents}
@@ -188,12 +214,20 @@ class LunarRoverMeshEnv(ParallelEnv):
         return self.base_station.num_packets_received
     
     def reset(self, seed=None, options=None):
+        # Explicit seed wins; otherwise draw a fresh one from seed_pool (if set)
+        # so each episode's spawn/goal layout varies instead of being frozen.
+        if seed is not None:
+            self.seed = seed
+        elif self.seed_pool:
+            self.seed = int(np.random.choice(self.seed_pool))
+
         self.radio_model.clear_cache()
         self.agents = self.possible_agents[:]
         self.sim_time = 0
         self.connections = defaultdict(set)
         self.custom_links = {}
         self.all_visible_links = []
+        self.packet_tx_log = []
         self.history = {"datarate": [], "energy": [], "bs_link_ratio": [], "avg_rss": []}
         self.agent_rss_history = {aid: [] for aid in self.possible_agents}
         self.agent_goals_completed = {aid: 0 for aid in self.possible_agents}
@@ -204,6 +238,7 @@ class LunarRoverMeshEnv(ParallelEnv):
         new_bs_x, new_bs_y = rng_env.uniform(0, self.width, size=(2,))
         self.base_station.x = new_bs_x
         self.base_station.y = new_bs_y
+        self.base_station.reset()
 
         self.bs_radio_map = self.radio_model.generate_map((self.base_station.x, self.base_station.y), '5.8')
 
@@ -226,6 +261,7 @@ class LunarRoverMeshEnv(ParallelEnv):
             agent.current_datarate = 0.0
             agent._cached_radio_map = None
             agent.nav_path = []
+            agent.reset_dtn_state()
             agent_rng = np.random.RandomState(self.seed + i)
             max_retries = 100
             for _ in range(max_retries):
@@ -267,8 +303,9 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.sim_time += 1
         
         # Reset viz and metrics for this step
-        self.all_visible_links = [] 
-        self.custom_links = {}     
+        self.all_visible_links = []
+        self.custom_links = {}
+        self.packet_tx_log = []
         for agent in self.agent_map.values():
             agent.current_datarate = 0.0  
 
@@ -287,6 +324,13 @@ class LunarRoverMeshEnv(ParallelEnv):
 
         # Batch update connectivity + RSS with a single vectorized map lookup
         bs_rssi_per_agent = self._update_connectivity_batch()
+
+        # Per-step reward for maintaining a live link to the base station,
+        # using bs_connected as just refreshed above for this step's position.
+        for agent_id in self.agents:
+            agent = self.agent_map[agent_id]
+            if agent.energy > 0 and agent.bs_connected:
+                rewards[agent_id] += self.REWARD_BS_LINK
 
         # metrics and cleanup
         global_truncate = self.sim_time >= self.EP_MAX_TIME
@@ -418,7 +462,7 @@ class LunarRoverMeshEnv(ParallelEnv):
         for agent in active_agents:
             if agent.bs_connected:
                 # agent learns what bs has
-                agent.network_state["BS_0"].update(self.base_station.packets_received)
+                agent.sync_bs_knowledge(self.base_station)
 
                 
         # If agents are neighbors, they also share their net state info
@@ -455,10 +499,17 @@ class LunarRoverMeshEnv(ParallelEnv):
             if targets_to_send:
                 pre_delivery = self.base_station.num_packets_received
                 if self.packet_mode == 'boolean':
-                    agent.send_packet(targets_to_send, self.sim_time)
+                    sent_id = agent.send_packet(targets_to_send, self.sim_time)
+                    if sent_id is not None:
+                        for t in targets_to_send:
+                            self.packet_tx_log.append(
+                                {"sender": agent_id, "target": t.id, "packet_id": sent_id})
                 else:
                     for target in targets_to_send:
-                        agent.send_packets_to_target(target, self.STEP_LENGTH, self.sim_time)
+                        sent_ids = agent.send_packets_to_target(target, self.STEP_LENGTH, self.sim_time)
+                        for pid in sent_ids:
+                            self.packet_tx_log.append(
+                                {"sender": agent_id, "target": target.id, "packet_id": pid})
                 delivered_now = self.base_station.num_packets_received - pre_delivery
                 rewards[agent_id] += delivered_now * self.REWARD_PACKET_DELIVERY
                 
@@ -477,7 +528,7 @@ class LunarRoverMeshEnv(ParallelEnv):
                 num_telemetry = int(bits_needed / PACKET_SIZE_BITS)
                 
                 for _ in range(num_telemetry):
-                    agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=5000, destination="BS_0", time=self.sim_time)
+                    agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time)
 
                 # science burst (simulating finding area of interest and generating large amounts of data)
                 if np.random.rand() < BURST_PROBABILITY:
@@ -491,7 +542,7 @@ class LunarRoverMeshEnv(ParallelEnv):
                     
                     if packets_to_gen > 0:
                         for _ in range(packets_to_gen):
-                            agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=5000, destination="BS_0", time=self.sim_time)
+                            agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time)
                             
         return actions, rewards, infos
 
@@ -520,31 +571,49 @@ class LunarRoverMeshEnv(ParallelEnv):
                 if self.routing_protocol == 'epidemic':
                     if self.routing_bw_limit:
                         dr = self.radio_model.get_throughput_pos(agent.x, agent.y, neighbor.x, neighbor.y)
-                        known_by_nbr = {p.packet_id for p in neighbor.payload_manager.buffer}
-                        agent.payload_manager.send_packets_rate_aware(
-                            neighbor, known_by_nbr, dr, self.STEP_LENGTH, self.sim_time)
-                        known_by_agent = {p.packet_id for p in agent.payload_manager.buffer}
-                        neighbor.payload_manager.send_packets_rate_aware(
-                            agent, known_by_agent, dr, self.STEP_LENGTH, self.sim_time)
+                        sent_a = agent.payload_manager.send_packets_rate_aware(
+                            neighbor, neighbor.payload_manager._ids, dr, self.STEP_LENGTH, self.sim_time)
+                        sent_b = neighbor.payload_manager.send_packets_rate_aware(
+                            agent, agent.payload_manager._ids, dr, self.STEP_LENGTH, self.sim_time)
                     else:
-                        agent.payload_manager.epidemic_forward(neighbor.payload_manager)
-                        neighbor.payload_manager.epidemic_forward(agent.payload_manager)
+                        sent_a = agent.payload_manager.epidemic_forward(neighbor.payload_manager)
+                        sent_b = neighbor.payload_manager.epidemic_forward(agent.payload_manager)
                 elif self.routing_protocol == 'spray_and_wait':
-                    agent.payload_manager.spray_forward(neighbor.payload_manager)
-                    neighbor.payload_manager.spray_forward(agent.payload_manager)
+                    sent_a = agent.payload_manager.spray_forward(neighbor.payload_manager)
+                    sent_b = neighbor.payload_manager.spray_forward(agent.payload_manager)
+                else:
+                    sent_a, sent_b = [], []
 
-                for p in agent.payload_manager.buffer:
-                    agent.network_state[agent.id].add(p.packet_id)
-                for p in neighbor.payload_manager.buffer:
-                    neighbor.network_state[neighbor.id].add(p.packet_id)
+                self.packet_tx_log.extend(
+                    {"sender": agent.id, "target": neighbor.id, "packet_id": pid} for pid in sent_a)
+                self.packet_tx_log.extend(
+                    {"sender": neighbor.id, "target": agent.id, "packet_id": pid} for pid in sent_b)
+                if sent_a:
+                    self.custom_links[(agent, neighbor)] = 'green'
+                if sent_b:
+                    self.custom_links[(neighbor, agent)] = 'green'
+
+        # Self-knowledge sync: once per active agent per step (not once per
+        # neighbor pair) — network_state[agent.id] tracks everything the agent
+        # has ever held, used when it shares state with neighbors.
+        for agent in active:
+            agent.network_state[agent.id].update(agent.payload_manager._ids)
 
         # Deliver everything to BS whenever directly connected
         for agent in active:
             if not agent.bs_connected:
                 continue
             pre = self.base_station.num_packets_received
-            for packet in list(agent.payload_manager.buffer):
+            buffer_snapshot = list(agent.payload_manager.buffer)
+            for packet in buffer_snapshot:
+                is_dup = packet.packet_id in self.base_station.packets_received
                 self.base_station.receive_packet(packet, self.sim_time)
+                self.packet_tx_log.append({
+                    "sender": agent.id, "target": self.base_station.id,
+                    "packet_id": packet.packet_id, "duplicate": is_dup,
+                })
+            if buffer_snapshot:
+                self.custom_links[(agent, self.base_station)] = 'cyan'
             delivered = self.base_station.num_packets_received - pre
             if delivered > 0:
                 rewards[agent.id] += delivered * self.REWARD_PACKET_DELIVERY
@@ -1130,6 +1199,11 @@ class LunarRoverMeshEnv(ParallelEnv):
             edge = 'white' if is_owner else 'black'
             
             ax.scatter(agent.x, agent.y, s=size, color=color, edgecolors=edge, linewidth=2, zorder=5)
+
+        ax.scatter(self.base_station.x, self.base_station.y, s=300, c='cyan', marker='^',
+                  edgecolors='black', zorder=6, label="Base Station")
+        ax.annotate("BS", xy=(self.base_station.x, self.base_station.y), xytext=(0, 10),
+                   textcoords='offset points', ha='center', color='cyan', fontweight='bold')
 
         ax.axis('off')
         ax.set_xlim([0, self.width])

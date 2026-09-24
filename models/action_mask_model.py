@@ -13,7 +13,7 @@ _SPATIAL_KEYS = {"terrain", "radio_map", "action_mask"}
 # Scalar keys fed to the network (alphabetical = flat-obs order after mask).
 _SCALAR_KEYS = [
     # -- disabled (kept for future use) --
-    # "buffer_usage",             # (1,)
+    "buffer_usage",             # (1,)
     # "energy",                   # (1,)
     # "num_packets",              # (1,)
     # "other_agent_vectors",      # (num_agents+1, 2)
@@ -27,7 +27,7 @@ _SCALAR_KEYS = [
 # Normalisation divisors per key (bring values into roughly [-1, 1]).
 _NORM = {
     # -- disabled (kept for future use) --
-    # "buffer_usage":             1.0,
+    "buffer_usage":             1.0,
     # "energy":                   5_000_000.0,
     # "num_packets":              1000.0,
     # "other_agent_vectors":      256.0,

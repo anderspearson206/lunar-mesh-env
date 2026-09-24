@@ -16,10 +16,13 @@ class BaseStation:
         self.height = height # bs could be higher than rovers, 
         # but we'd have to retrain the model for that.
         # Can we use the 3m height model for BS used in RLD paper?
-        self.id = "BS_0"  
+        self.id = "BS_0"
         self.num_packets_received = 0
         self.num_duplicates_received = 0
         self.packets_received = set()
+        # Arrival-ordered log mirroring packets_received, so agents can sync
+        # incrementally (only the new tail) instead of re-scanning the full set.
+        self.packets_received_log = []
         self.delivered_metrics = []
 
     def get_position(self) -> Tuple[float, float]:
@@ -31,7 +34,8 @@ class BaseStation:
             self.num_duplicates_received += 1
         else:
             self.packets_received.add(packet.packet_id)
-            
+            self.packets_received_log.append(packet.packet_id)
+
             # Calculate space-time metrics on first arrival
             delay_steps = current_step - packet.gen_step
             distance_m = np.sqrt((self.x - packet.origin_x)**2 + (self.y - packet.origin_y)**2)
@@ -53,6 +57,13 @@ class BaseStation:
             "num_duplicates_received": self.num_duplicates_received
         }
         return state
+
+    def reset(self):
+        self.num_packets_received = 0
+        self.num_duplicates_received = 0
+        self.packets_received = set()
+        self.packets_received_log = []
+        self.delivered_metrics = []
 
 
 class MarlAgent(ABC):
@@ -135,9 +146,13 @@ class MarlMeshDTNAgent(MarlAgent):
         self.network_state = defaultdict(set)
         # Initialize self state
         self.network_state[self.id] = set()
-        
+        # How many entries of base_station.packets_received_log this agent has
+        # already synced into network_state["BS_0"] — lets sync_bs_knowledge
+        # copy only the new tail instead of re-scanning the whole BS set.
+        self._bs_sync_idx = 0
+
         self.nav_path: List[Tuple[int, int]] = []  # pathfinding state
-        
+
 
     def __str__(self):
         return self.id
@@ -147,7 +162,13 @@ class MarlMeshDTNAgent(MarlAgent):
         if not isinstance(other, MarlMeshDTNAgent):
             return NotImplemented
         return self.ue_id < other.ue_id
-    
+
+    def reset_dtn_state(self):
+        self.payload_manager.reset()
+        self.network_state = defaultdict(set)
+        self.network_state[self.id] = set()
+        self._bs_sync_idx = 0
+
     def receive_packet(self, packet: Packet, current_step: int):
         self.payload_manager.receive_packet(packet)
         self.network_state[self.id].add(packet.packet_id)
@@ -158,27 +179,40 @@ class MarlMeshDTNAgent(MarlAgent):
         """
         for agent_id, packet_set in other_agent_state.items():
             self.network_state[agent_id].update(packet_set)
-            
+
+    def sync_bs_knowledge(self, base_station: 'BaseStation'):
+        """
+        Incrementally copies newly-arrived BS packet ids into network_state["BS_0"].
+        Only scans the tail added since the last sync, instead of re-unioning the
+        full (monotonically growing) packets_received set every step.
+        """
+        log = base_station.packets_received_log
+        if self._bs_sync_idx < len(log):
+            self.network_state["BS_0"].update(log[self._bs_sync_idx:])
+            self._bs_sync_idx = len(log)
+
+
 
     def send_packet(self, targets: List[MarlAgent|BaseStation], current_step: int):
-        self.payload_manager.send_packet(targets, current_step)
-        
+        """Returns the sent packet's id, or None if the buffer was empty."""
+        return self.payload_manager.send_packet(targets, current_step)
+
     def send_packets_to_target(self, target, step_duration, current_step: int):
         """
-        for rate based sending 
+        for rate based sending. Returns the list of packet ids sent.
         """
         target_id = target.id
         data_rate = self.radio_model.get_throughput_pos(self.x, self.y, target.x, target.y)
-        
+
         # get network state
         target_known = self.network_state.get(target_id, set())
-        
+
         # Send
-        sent_count = self.payload_manager.send_packets_rate_aware(
+        sent_ids = self.payload_manager.send_packets_rate_aware(
             target, target_known, data_rate, step_duration, current_step
         )
-        
-        return sent_count
+
+        return sent_ids
     
     
     def cleanup_buffer(self):
