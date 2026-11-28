@@ -1,0 +1,5 @@
+# MPC + MCTS: waypoint + prior every step, tree also rewards BS throughput.
+mcts:
+  inject: waypoint+prior
+  every: 1
+  w_bs: 0.05

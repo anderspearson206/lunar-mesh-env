@@ -1,0 +1,119 @@
+# PPO training hyperparameters (examples/train_ppo_nav_only_epidemic.py). Env/scenario
+# settings shared with the benchmark and MPC planner (num_agents, map_name, seeds,
+# dtn.packet_ttl, training.num_env_runners) stay in the main conf/config.yaml; only
+# the PPO-algorithm-specific knobs live here. Model architecture (currently a fixed
+# 256x256 MLP) lives in models/mlp_nav_only_model.py, not here.
+train_batch_size: 4000
+lr: 5.0e-5
+lambda_: 0.95
+clip_param: 0.2
+entropy_coeff: 0.05
+num_sgd_iter: 10
+grad_clip: 1.0
+minibatch_size: 512
+# Default training length; overridden by --iterations. Checkpoints are written every
+# checkpoint_freq iterations plus a final one, and the best (by episode_reward_mean)
+# is what conf/latest_checkpoint.txt ends up pointing to.
+total_iterations: 100
+checkpoint_freq: 50
+wandb_project: lunar-mesh-rl
+
+# Per-step reward/penalty/cost terms, read by LunarRoverMeshEnv.__init__ (lunar_mesh_env/
+# marl_env.py) and inherited by every subclass (nav_only_epidemic, lozano_rl_nav, ...).
+# Only PPO reads rewards during training — A*/MPPI/random still compute them each step
+# (env.step() always fills `rewards`), but ignore the values entirely, since they act on
+# cost functions or fixed paths instead. Values below equal the current hardcoded defaults.
+rewards:
+  cost_move_per_step: 5.0
+  cost_tx_5g_per_step: 0.0
+  cost_tx_415_per_step: 0.0
+  cost_idle_per_step: 0.1
+  reward_peer_link: 1.0        # per-step reward for a live link to any peer rover
+  reward_bs_link: 15.0         # per-step reward for a live base-station link
+  # The rovers know how to reach the goal (preset path) but since we allow them to
+  # leave the path for comms, we need to reward them for arriving.
+  reward_goal_arrival: 100.0
+  reward_dist_scale: 2.0       # reward per unit of per-step progress toward the goal
+  penalty_fail: -0.1
+  penalty_invalid_move: -1.0
+  # Coverage reward: agents earn this per newly illuminated pixel (signal >= threshold).
+  # The coverage map starts from the BS radio map so only rover-added coverage counts.
+  reward_coverage_per_pixel: 0.0   # 0.002 to enable
+  reward_packet_delivery: 0.0      # 0.4 to enable
+  reward_low_buffer: 0.0           # per-step reward x (1 - buffer_fill); 0 = disabled
+  penalty_buffer_overflow: 0.0     # -5.0 to enable
+  # Touched-based relay credit (LunarRoverMeshTouchedRewardEnv and subclasses only —
+  # lozano_rl_nav, lozano_dqn's A*-comm base, etc; a no-op elsewhere): REWARD_RELAY per
+  # unique packet delivered, credited to every agent in packet.touched. At the default
+  # 10.0, with packet_mode="rate" generating thousands of packets/episode, this can
+  # dwarf nav rewards by ~100x and collapse joint nav+comm training to comm-only
+  # behavior (goals_completed -> 0) — see lozano_rl_nav_reward_tuning below.
+  reward_relay: 10.0
+
+# Optuna search over the reward weights above (examples/tune_ppo_rewards.py). Each trial
+# trains a fresh PPO policy (train_ppo_nav_only_epidemic.py's default multi-map mode, on
+# benchmark.maps.train) under a sampled set of reward weights, via --reward-overrides,
+# then scores the resulting checkpoint on eval_seeds_per_map seeds of seeds.train across
+# every benchmark.maps.train map — never benchmark.maps.test or seeds.eval (protocol
+# rule 3 in conf/config.yaml's benchmark: section). Trials train sequentially: each one
+# saturates all of training.num_env_runners, unlike the MPPI tuner's --workers (which
+# parallelize cheap per-episode planner rollouts, not full training runs — a PPO trial
+# here is a full, if short, training run).
+# load_config() lifts this out to config["ppo_reward_tuning"]; it isn't a reward weight.
+reward_tuning:
+  n_trials: 30
+  iterations: 75          # per-trial training length, short for cost (a full run is ~150)
+  eval_seeds_per_map: 1    # first N of seeds.train
+  eval_steps: 250
+  objectives: [goals_completed, unique_packets]
+  results_dir: results/optuna_ppo
+  # Only currently-active (nonzero) reward terms most likely to trade off nav vs comms;
+  # reward_packet_delivery is included despite being 0 today since it's the one weight
+  # that would let the policy directly optimize packets delivered, rather than only
+  # through the REWARD_BS_LINK proxy (a live link, whether or not it's actually used).
+  space:
+    reward_bs_link:         {type: float, low: 0.0,  high: 40.0}
+    reward_dist_scale:      {type: float, low: 0.5,  high: 5.0}
+    reward_goal_arrival:    {type: float, low: 20.0, high: 300.0}
+    reward_packet_delivery: {type: float, low: 0.0,  high: 2.0}
+
+# Optuna search for train_ppo_lozano_rl_nav.py (joint RL nav + Lozano single-edge RL
+# comm) — a separate study from reward_tuning above, since the trade-off here is
+# specifically nav-vs-comm reward scale, not nav_only_epidemic's reward shaping.
+# Motivation (2026-09-30): the default reward_relay=10.0 completely collapsed
+# navigation (goals_completed=0.000 over the whole test split) because per-episode
+# relay reward (~7000 delivered packets x 10.0 x ~1.4 avg touched agents ~ 100,000)
+# outweighed goal-arrival reward (~15 goals x 100.0 = 1,500) by ~100x. A hand-picked
+# reward_relay=0.3 partially fixed it (goals_completed 0.000 -> 1.400, delivery_ratio
+# actually improved slightly, 0.620 -> 0.698) but is nowhere near astar's 14.7
+# goals/episode — a single value wasn't enough, hence this proper search.
+# Motivation for reward_peer_link in the space (2026-10-09): newly wired up (was dead
+# code). At its default 1.0, a 2-agent retrain improved delivery_ratio nicely
+# (0.305 -> 0.555) but a 3-agent retrain collapsed it (0.521 -> 0.053) via reward
+# hacking -- bs_connected_frac/mean_rssi_bs actually IMPROVED (agents cluster for the
+# free per-step link reward) while unique_packets fell ~90%, since 3 agents offer up
+# to 2 peer-link slots per rover vs 2-agent's single pairwise link, making the reward
+# much easier to farm without relaying. Tuning it (rather than reverting to a fixed
+# guess) is why reward_relay/reward_goal_arrival alone weren't enough either.
+# load_config() lifts this out to config["lozano_rl_nav_reward_tuning"].
+lozano_rl_nav_reward_tuning:
+  n_trials: 20
+  iterations: 75           # per-trial training length (a full run is 200)
+  eval_seeds_per_map: 1     # first N of seeds.train
+  eval_steps: 250
+  objectives: [goals_completed, delivery_ratio]
+  results_dir: results/optuna_lozano_rl_nav
+  space:
+    reward_relay:              {type: float, low: 0.01, high: 10.0, log: true}
+    reward_goal_arrival:       {type: float, low: 20.0, high: 300.0}
+    reward_peer_link:          {type: float, low: 0.0,  high: 2.0}
+    # Coverage reward (2026-10-11): credits agents jointly for each NEW pixel above
+    # MIN_DBM_THRESHOLD added to the running coverage map beyond what the BS already
+    # covers (_compute_coverage_reward in marl_env.py), split evenly per agent per
+    # step. delta can be large (thousands of pixels early in an episode), so the
+    # per-pixel weight must stay tiny -- bracketing the long-unused suggested default
+    # of 0.002 (rewards.reward_coverage_per_pixel's comment) by roughly an order of
+    # magnitude either side; low=0.0 keeps "disabled" inside the search space (needed
+    # for test_reward_tuning_space_contains_current_config, since the current config
+    # value is 0.0) and lets Optuna confirm/deny whether coverage reward helps at all.
+    reward_coverage_per_pixel: {type: float, low: 0.0,  high: 0.02}

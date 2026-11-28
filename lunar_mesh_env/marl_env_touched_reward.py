@@ -12,32 +12,18 @@ search all agent buffers immediately after delivery.
 """
 
 from .marl_env_mlp_gat import LunarRoverMeshMLPGATEnv
+from .reward_utils import credit_touched_relay
 
 
 class LunarRoverMeshTouchedRewardEnv(LunarRoverMeshMLPGATEnv):
-    REWARD_RELAY = 10.0  # per unique packet delivered, to every agent in touched
+    # REWARD_RELAY (per unique packet delivered, to every agent in touched) is set from
+    # config in LunarRoverMeshEnv.__init__ (rewards.reward_relay, default 10.0) — no
+    # class-level override here, so it goes through the same config/--reward-overrides
+    # path as every other reward weight.
 
     def _handle_communication_step(self, actions, rewards, infos):
         prev_received = set(self.base_station.packets_received)
         result = super()._handle_communication_step(actions, rewards, infos)
-
         new_ids = self.base_station.packets_received - prev_received
-        if not new_ids:
-            return result
-
-        # Packets are shared references and stay in sender buffers until next
-        # step's cleanup, so search all agent buffers for the new packet IDs.
-        found = {}
-        for agent in self.agent_map.values():
-            for p in agent.payload_manager.buffer:
-                if p.packet_id in new_ids and p.packet_id not in found:
-                    found[p.packet_id] = p
-            if len(found) == len(new_ids):
-                break
-
-        for packet in found.values():
-            for agent_id in packet.touched:
-                if agent_id in rewards:
-                    rewards[agent_id] += self.REWARD_RELAY
-
+        credit_touched_relay(self, rewards, new_ids)
         return result

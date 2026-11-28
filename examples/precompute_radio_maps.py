@@ -75,6 +75,9 @@ def main():
         env_height=MAP_SIZE,
         dummy_mode=False,
         device=device,
+        # Store raw model output: RadioMapModelLookup applies calibration_offset_db
+        # at read time, so baking it in here would apply it twice.
+        calibration_offset_db=0.0,
     )
 
     # ── Allocate output (memory-mapped so RAM is not saturated) ───────────────

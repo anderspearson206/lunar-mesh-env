@@ -32,13 +32,15 @@ class RadioMapModelLookup(RadioMapModelNN):
                  heightmap: np.ndarray,
                  env_width: float = 256,
                  env_height: float = 256,
-                 maps_array: np.ndarray = None):
+                 maps_array: np.ndarray = None,
+                 calibration_offset_db: float = -30.0):
         super().__init__(
             model_paths={},
             heightmap=heightmap,
             env_width=env_width,
             env_height=env_height,
             dummy_mode=True,
+            calibration_offset_db=calibration_offset_db,
         )
         self.dummy_mode = False
         self.maps_path  = maps_path
@@ -71,7 +73,11 @@ class RadioMapModelLookup(RadioMapModelNN):
         tx_y = int(round(np.clip(tx_pos[1], 0, self.height - 1)))
         key = (tx_y, tx_x)
         if key not in self._map_cache:
-            self._map_cache[key] = self.maps[tx_y, tx_x].astype(np.float32)
+            # Field calibration (see RadioMapModelNN.__init__): applied here, right
+            # after pulling the small per-TX slice out of the mmap'd array, not at
+            # the array level — adding a constant to the full 8.6 GB array would
+            # force it to materialize in memory, defeating the lazy mmap.
+            self._map_cache[key] = self.maps[tx_y, tx_x].astype(np.float32) + self.calibration_offset_db
         return self._map_cache[key]
 
     def generate_map_batch(self,
@@ -85,9 +91,24 @@ class RadioMapModelLookup(RadioMapModelNN):
                             origin_x: float, origin_y: float,
                             target_x: float, target_y: float,
                             _freq: str = '5.8') -> float:
-        """Read a single dBm value directly — no full-map load needed."""
-        tx_x = int(round(np.clip(target_x, 0, self.width  - 1)))
-        tx_y = int(round(np.clip(target_y, 0, self.height - 1)))
-        rx_x = int(round(np.clip(origin_x, 0, self.width  - 1)))
-        rx_y = int(round(np.clip(origin_y, 0, self.height - 1)))
-        return float(self.maps[tx_y, tx_x, rx_y, rx_x])
+        """Read a single dBm value directly — no full-map load needed.
+
+        origin = TX (matches generate_map(tx_pos) and the base class's documented
+        contract: "signal at target, from a map generated at origin"). Previously this
+        read tx from target_x/y instead — silently swapped relative to generate_map's
+        own convention in this same class, and to every caller across the codebase that
+        assumes get_signal_strength(self_pos, other_pos) means "signal received at
+        other, from self transmitting." The precomputed maps are measurably
+        non-reciprocal (direction matters, often by several dB), so this wasn't a
+        no-op: every RSSI value read through this method (mean_rssi_bs, the debug
+        visualizer's connection list / trail coloring, the base env's comm action
+        mask, and any RL env building comm features from get_signal_strength) was the
+        wrong direction. bs_connected and epidemic routing were unaffected — they read
+        LunarRoverMeshEnv.maps directly (via _update_connectivity_batch), bypassing
+        this method entirely."""
+        tx_x = int(round(np.clip(origin_x, 0, self.width  - 1)))
+        tx_y = int(round(np.clip(origin_y, 0, self.height - 1)))
+        rx_x = int(round(np.clip(target_x, 0, self.width  - 1)))
+        rx_y = int(round(np.clip(target_y, 0, self.height - 1)))
+        # Field calibration — see RadioMapModelNN.__init__'s calibration_offset_db.
+        return float(self.maps[tx_y, tx_x, rx_y, rx_x]) + self.calibration_offset_db

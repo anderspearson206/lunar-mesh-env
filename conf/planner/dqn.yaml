@@ -1,0 +1,30 @@
+# DDQN training hyperparameters (examples/train_dqn_lozano.py). Env/scenario settings
+# shared across algorithms (num_agents, map_name, seeds, dtn.packet_ttl,
+# training.num_env_runners) stay in the main conf/config.yaml. Reward weights are
+# shared with PPO too — conf/planner/ppo.yaml's rewards: section — since they're a
+# LunarRoverMeshEnv-level property, not specific to which RL algorithm trains on them.
+#
+# Implements the GAT-DDQN algorithm from "Learning Decentralized Routing Policies via
+# Graph Attention-based Multi-Agent Reinforcement Learning in Lunar Delay-Tolerant
+# Networks" (Lozano-Cuadra): A* handles movement (lunar_mesh_env/marl_env_astar_comm.py),
+# DDQN picks one comm edge per step (hold / a peer / the BS) — lunar_mesh_env/
+# marl_env_lozano.py, action_type="discrete".
+lr: 1.0e-4
+train_batch_size: 32
+double_q: true               # DDQN, matches Lozano's paper
+replay_buffer_size: 50000
+target_update_freq: 500     # env steps between target-network syncs
+n_step: 3                   # multi-step TD targets
+epsilon_start: 1.0
+epsilon_end: 0.02
+epsilon_timesteps: 40000   # steps for epsilon_start -> epsilon_end. At this config's ~1000
+                            # env-steps/iteration (18 workers x rollout_fragment_length=4),
+                            # 200000 meant epsilon barely left 1.0 across a full 200-iteration
+                            # run (episode_reward_mean stayed flat the entire time) — 40000
+                            # decays within the first ~40 iterations, leaving most of the
+                            # 200-iteration budget for exploitation instead of exploration.
+gamma: 0.99
+grad_clip: 1.0
+total_iterations: 200
+checkpoint_freq: 50
+wandb_project: lunar-mesh-rl

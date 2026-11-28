@@ -1,0 +1,41 @@
+# A* pathfinding config, used by any A* baseline (examples/debug_visualizer.py's
+# --astar / --compare-astar, examples/benchmark.py's astar/astar_spray/astar_tuned/
+# astar_tuned_spray algorithms, examples/diagnose_packet_fate.py, etc.) and tuned by
+# examples/tune_astar.py (whose search space is the tuning: section below).
+#
+# To run the benchmark/visualizer with a tuned Optuna trial instead of these defaults,
+# use --astar-params results/optuna_astar/<study>/pareto/trial_N.yaml rather than
+# editing this file — that keeps this file as the readable, versioned baseline (the
+# plain "astar"/"astar_spray" algorithms always use radio_weight: 0.0 below, so the
+# comparison table shows the tuned variant's actual benefit over the untuned one).
+# Pathfinding grid connectivity.
+#   "4dir": cardinal-only (N/S/E/W) — lunar_mesh_env.pathfinding.a_star_search.
+#           Cannot move diagonally, so paths staircase and are systematically
+#           longer than necessary for non axis-aligned goals.
+#   "8dir": cardinal + diagonal — lunar_mesh_env.pathfinding.a_star_search_rm.
+#           Matches the rover's actual 9-way action space, giving a fair,
+#           direct-distance baseline.
+algorithm: "8dir"
+
+# Only used when algorithm == "8dir". Weight on staying in strong signal (measured
+# against the base station's coverage map) vs. shortest distance — see
+# lunar_mesh_env/pathfinding.py's a_star_search_rm (radio_penalty = norm_radio_cost *
+# radio_weight, added to each candidate move's cost). 0.0 = pure distance/incline
+# routing, no signal bias; never tuned before this.
+radio_weight: 0.0
+
+# Optuna search over radio_weight (examples/tune_astar.py). Trials run A* on this
+# fixed subset of the TRAIN split only, never the test maps or seeds.eval. Tuned
+# under epidemic routing (the standard default); the resulting radio_weight is
+# reused as-is for the astar_tuned_spray benchmark variant too, mirroring how MPC's
+# tuned params are shared across its own Epidemic/Spray/Lozano variants.
+# load_config() lifts this out to config["astar_tuning"]; it isn't a planner argument.
+tuning:
+  n_trials: 30
+  maps: [hm_0, hm_1, hm_2, hm_3, hm_4, hm_5, hm_6, hm_7, hm_8, hm_9, hm_10, hm_11, hm_12, hm_13, hm_14, hm_15, hm_16, hm_17, hm_18, hm_19, hm_20, hm_21, hm_22, hm_23, hm_24, hm_25]
+  seeds_per_map: 1          # first N of seeds.train
+  steps: 250
+  objectives: [goals_completed, unique_packets]
+  results_dir: results/optuna_astar
+  space:
+    radio_weight: {type: float, low: 0.0, high: 5.0}

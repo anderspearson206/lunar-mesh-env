@@ -1,0 +1,115 @@
+# General project configuration.
+#
+# Central place for options shared or reused across scripts (training,
+# eval, and debug tooling), instead of hardcoding them per-script. Grows
+# as more of the repo's scattered constants move here.
+
+# Number of rovers to simulate. Read by examples/debug_visualizer.py and
+# examples/train_ppo_nav_only_epidemic.py. Must match whatever a loaded
+# --checkpoint was trained with — it drives other_agent_connectivity's
+# observation dim, and thus model input size.
+num_agents: 2
+
+# Length of the per-agent move-history buffer kept in observations.
+history_len: 4
+
+# Heightmap/scenario identifier. Used to build paths like
+# ".../hm/{map_name}.npy" and "radio_maps_{map_name}.npy" — change this
+# instead of editing HM_PATH/MAPS_PATH in each script.
+map_name: "hm_27"
+
+# Minimum RSSI (dBm) for a link to count as "connected" — drives bs_connected,
+# peer-connectivity masks, coverage-map accounting (LunarRoverMeshEnv.MIN_DBM_THRESHOLD,
+# marl_env.py), and MPC's reachability checks (MPPIPlanner.min_dbm, passed in from
+# env.MIN_DBM_THRESHOLD by algorithms.py's make_mpc_action_fn — not independently
+# configurable). Was a bare -82.0 literal in marl_env.py's __init__ until this was
+# added; see get_throughput_rss() in radio_model_nn.py for where this value comes from.
+min_dbm_threshold: -82.0
+
+seeds:
+  # Pool of seeds used to vary the spawn/goal layout during training. Each
+  # env.reset() picks a random seed from this list (LunarRoverMeshEnv's
+  # seed_pool constructor arg) instead of reusing one fixed seed forever —
+  # a fixed seed produces the exact same goal sequence every episode, which
+  # let the policy memorize a fixed waypoint path instead of learning to
+  # actually navigate to wherever the current goal is.
+  train: [19, 23, 47, 61, 83, 101, 127, 149]
+
+  # Held-out seeds for evaluation/debugging (examples/debug_visualizer.py,
+  # examples/eval_ppo_checkpoint.py), disjoint from `train` so eval measures
+  # genuine generalization rather than replaying a memorized layout.
+  eval: [99, 211, 199, 233, 251]
+
+training:
+  # Parallel rollout workers for PPO training (examples/train_ppo_nav_only_epidemic.py).
+  # Total concurrent trajectories per training batch = num_env_runners * num_agents,
+  # and PPO's effective sample diversity per gradient update scales with that product,
+  # not just the raw batch size. Set to 18 (was a hardcoded 6) so a 1-agent run keeps
+  # the same 18 concurrent trajectories/batch that a 6-runner, 3-agent run had —
+  # confirmed empirically that dropping to 6x1=6 caused a goal-overshoot regression
+  # that 6x3=18 (or more iterations) fixed.
+  num_env_runners: 18
+
+  # CPUs Ray reserves per env runner. Default is 1.0, but num_env_runners * this
+  # must fit the machine's core count (+1 for the driver). This env is lightweight
+  # (lookup-table radio model, small MLP), so workers can safely share cores —
+  # 0.5 lets 18 runners fit in 9 CPUs instead of 18, well within a 16-core machine.
+  # Lower it further (e.g. 0.25) if num_env_runners grows past what this still fits.
+  cpus_per_env_runner: 0.5
+
+dtn:
+  # Size of one telemetry/burst packet, in bits (10,000,000 bits ≈ 1.25 MB).
+  packet_size_bits: 10000000
+  # Size of a "science event" burst, in megabits.
+  burst_size_mbits: 10.0
+  # Default background per-step telemetry data rate, in Mbps — LunarRoverMeshEnv's
+  # data_rate_mbps constructor default. Matches the value that was actually driving
+  # simulations before this was config-driven (was previously hardcoded 10.0,
+  # disconnected from a since-unused module constant of 50).
+  telemetry_rate_mbps: 10.0
+  # Per-step probability of a science-event burst firing.
+  burst_probability: 0.0
+  # Steps before an undelivered packet expires.
+  packet_ttl: 5
+  buffer_capacity_bits: 107374182400 # 100 * 1024**3 bits ≈ 13.4 GB
+
+# A* (pathfinding algorithm + its Optuna tuning search space), MPC (MPPI planner +
+# tuning), and PPO (training hyperparameters) configs live in conf/planner/astar.yaml,
+# conf/planner/mpc.yaml, and conf/planner/ppo.yaml — load_config() merges them in under
+# the `astar:` / `astar_tuning:` / `mpc:` / `mpc_tuning:` / `ppo:` keys, same as if they
+# were still inline here.
+
+benchmark:
+  # Standard test procedure (examples/benchmark.py). Protocol:
+  #  1. Every algorithm runs the same (map, seed) episodes; a fresh env per episode.
+  #  2. Each (algorithm, map, seed) runs once: all algorithms are deterministic per seed.
+  #  3. Test maps and seeds.eval are never used for tuning. Tune on `--split train`
+  #     (maps.train + seeds.train). Train/test maps and train/eval seeds are asserted disjoint.
+  #  4. Maps are the independent unit; CIs are bootstrapped over per-map means.
+  #  5. A seed fixes BS position, spawns and goals independent of terrain, so the
+  #     episode seed is base seed + 1000 * map index (each (map, seed) episode gets its
+  #     own layout; the effective seed is what episodes.csv and the debug commands show).
+  #     Compare totals under the step budget, not per-goal.
+  steps: 250
+  routing: epidemic
+  ttl: 5
+  algorithms: [astar]     # astar | mpc | random | {type: ppo, model: ..., checkpoint: ...}
+  seeds_per_map: 2        # first N of seeds.eval (test split) / seeds.train (train split)
+  # 35-map pool (DATA_MAPS/radio_maps_hm_0.npy .. hm_34.npy, all precomputed),
+  # sequential split: hm_0-25 train (26 maps), hm_26-34 test (9 maps). Supersedes
+  # the earlier 20-map/10-10 split — results under the two splits aren't directly
+  # numerically comparable.
+  maps:
+    train: [hm_0, hm_1, hm_2, hm_3, hm_4, hm_5, hm_6, hm_7, hm_8, hm_9, hm_10, hm_11, hm_12, hm_13, hm_14, hm_15, hm_16, hm_17, hm_18, hm_19, hm_20, hm_21, hm_22, hm_23, hm_24, hm_25]
+    test: [hm_26, hm_27, hm_28, hm_29, hm_30, hm_31, hm_32, hm_33, hm_34]
+  # Maps existing PPO checkpoints were trained on. Shown per map but excluded from
+  # a PPO algorithm's aggregate and from paired comparisons.
+  # Empty because conf/latest_checkpoint.txt's current checkpoint (nav_only_epidemic_
+  # multimap_train0-9, examples/train_ppo_nav_only_epidemic.py's default multi-map mode)
+  # trained only on benchmark.maps.train, so it's untainted on the full test split.
+  # Earlier single-map checkpoints (nav_only_epidemic_1_agent_bs_link,
+  # nav_only_epidemic_2agent_ttl5) trained on hm_18 only — restore [hm_18] here (or
+  # [hm_18, hm_15] if also referencing an even older hm_15 run) before benchmarking one
+  # of those by explicit checkpoint path with `ppo:<model>:<path>`.
+  ppo_trained_on: []
+  results_dir: results/benchmark

@@ -1,0 +1,27 @@
+# Gas Works real-terrain scenario: 2 "mushrs" confined to asphalt routes + 1 free cube rover.
+# Routes are node-id sequences in the graph built from path_mask (lunar_mesh_env/path_graph.py);
+# node ids: 1 W end of the road, 2 E end, 3/4/5 road junctions, 6/7/8 hill loop, 9/10 SE branch.
+map: gasworks_terrain
+hm: DATA/radio_data_2/radio_data_2/hm/gasworks_terrain.npy
+num_agents: 3                       # rover_0, rover_1 = mushrs (scripted); rover_2 = cube rover
+bs_pos: [130, 100]                  # pixel (x, y); 1 px = 1 m
+path_mask: DATA/gasworks/asphalt_mask.npy   # hand-drawn from the Gas Works slide (see git/notes)
+# Starts/goals of the free rover are only sampled where height > this (excludes the water,
+# which is exactly 0 in the heightmap). Movement is not restricted by it.
+free_min_height: 0.05
+# Confine the cube rover (rover_2) to the hill top as a relay: its start and every goal are
+# sampled in this box (x_min, x_max, y_min, y_max in px; summit is ~(79,136), 15.9 m).
+# Movement itself is not restricted, MPC can still leave the box to reach a goal.
+agent_sectors:
+  rover_2: [52, 102, 112, 162]
+scripted:
+  rover_0:
+    route: [3, 6, 8, 7, 4, 3]       # loop around the hill
+    mode: loop
+    speed_scale: 1.0                # x the cube rover's 4 px/step; mushr speed not yet measured
+    goal_spacing: 40                # px of route between consecutive goals
+  rover_1:
+    route: [2, 5, 9, 10]            # east end of the road, then the SE branch
+    mode: pingpong
+    speed_scale: 1.0
+    goal_spacing: 40

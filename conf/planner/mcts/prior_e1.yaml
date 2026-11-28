@@ -1,0 +1,4 @@
+# MPC + MCTS: prior sample only, search every step.
+mcts:
+  inject: prior
+  every: 1

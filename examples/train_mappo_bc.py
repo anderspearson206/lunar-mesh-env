@@ -50,6 +50,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from lunar_mesh_env import LunarRoverMeshEnv, RadioMapModelNN
+from lunar_mesh_env.algorithms import load_config
+
+_config = load_config()
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -79,7 +82,7 @@ CHECKPOINT_FREQ     = 20
 # EM illumination reward (MAPPO fine-tuning only)
 # Reward = delta_coverage * EM_REWARD_SCALE, shared equally across agents.
 # Coverage = fraction of 256×256 cells where at least one agent's signal ≥ threshold.
-CONNECT_THRESHOLD_DBM = -82.0   # matches the connectivity threshold in marl_env.py
+CONNECT_THRESHOLD_DBM = _config.get("min_dbm_threshold", -82.0)   # conf/config.yaml — matches LunarRoverMeshEnv.MIN_DBM_THRESHOLD
 EM_REWARD_SCALE       = 5.0     # tune relative to navigation rewards (~2–100 range)
 
 # ---------------------------------------------------------------------------

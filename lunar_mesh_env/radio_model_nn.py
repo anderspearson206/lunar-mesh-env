@@ -30,10 +30,11 @@ class RadioMapModelNN:
                  image_size: int = 256,
                  dummy_mode: bool = False,
                  max_cache_size: int = 1000,
-                 device: str = None):
-        
+                 device: str = None,
+                 calibration_offset_db: float = -30.0):
+
         # print("Initializing Generative RadioMapModel...")
-    
+
         if device:
             self.device = torch.device(device)
         else:
@@ -46,7 +47,16 @@ class RadioMapModelNN:
         self.image_size = image_size
         self.width = env_width
         self.height = env_height
-        
+        # Field calibration (2026-10-17): real hardware measures ~30 dB lower than this
+        # model predicts at matching geometry — the training dataset's dBm normalization
+        # (the 210.0/-200.0 affine transform below) implicitly assumes a transmit power/
+        # antenna gain higher than the actual rover hardware's. Applied as a uniform
+        # subtraction wherever a real (non-dummy) dBm value is produced — physically
+        # correct for a pure TX-power difference, which shifts received power additively
+        # in dB without changing the propagation shape. Override to 0.0 to recover the
+        # raw, uncalibrated model output (e.g. for comparing against the original dataset).
+        self.calibration_offset_db = calibration_offset_db
+
         self.dummy_mode = dummy_mode
         if dummy_mode:
             if type(self) is RadioMapModelNN:
@@ -170,6 +180,16 @@ class RadioMapModelNN:
         rss = self.get_signal_strength(origin_x, origin_y, target_x, target_y, freq)
         return self.get_throughput_rss(rss, freq)
     
+    low_rate_mbps = 0.0        # class defaults: no low-rate tier
+    low_rate_min_dbm = -82.0
+
+    def set_low_rate(self, mbps: float, min_dbm: float):
+        """Links between min_dbm and the table's -82 dBm floor carry `mbps` (5.8 GHz band only)
+        instead of 0. Pair min_dbm with the env's connection threshold so that "connected" means
+        "can carry data" -- otherwise a lowered min_dbm_threshold flags links connected that move
+        no packets."""
+        self.low_rate_mbps, self.low_rate_min_dbm = float(mbps), float(min_dbm)
+
     def get_throughput_rss(self, rss:float, frequency_band='5.8') -> float:
         """
         Returns throughput in Mbps based on RSS (dBm).
@@ -206,6 +226,9 @@ class RadioMapModelNN:
             if rss >= -79: return (N_dsc*N_bpsc['QPSK']*R_cr[0]/T_symbol)/1e6 # QPSK 1/2, 12Mbps
             if rss >= -81: return (N_dsc*N_bpsc['BPSK']*R_cr[1]/T_symbol)/1e6 # BPSK 3/4, 9Mbps
             if rss >= -82: return (N_dsc*N_bpsc['BPSK']*R_cr[0]/T_symbol)/1e6 # BPSK 1/2, 6Mbps
+            # Optional low-rate tier below the table (set_low_rate): robust-modulation radios that
+            # still link a few dB past BPSK 1/2's sensitivity. Off by default.
+            if self.low_rate_mbps and rss >= self.low_rate_min_dbm: return self.low_rate_mbps
             return 0.0                  # Disconnected
 
         elif frequency_band == '415':
@@ -346,7 +369,7 @@ class RadioMapModelNN:
             
             # convert back to correct range based on oriinal training
             # dataloaders
-            output_dbm = (output_map_0_1 * 210.0) - 200.0 
+            output_dbm = (output_map_0_1 * 210.0) - 200.0 + self.calibration_offset_db
             # print(f"Generated batch of {batch_size} radiomaps at frequency={frequency}")
             return output_dbm
        
@@ -437,7 +460,7 @@ class RadioMapModelNN:
             
             # convert back to correct range based on oriinal training
             # dataloaders
-            output_dbm = (output_map_0_1 * 210.0) - 200.0
+            output_dbm = (output_map_0_1 * 210.0) - 200.0 + self.calibration_offset_db
             self._add_to_cache(tx_pos[0], tx_pos[1], frequency, output_dbm)
             # print(f"Generated radiomap at tx_pos={tx_pos}, frequency={frequency}")
             return output_dbm

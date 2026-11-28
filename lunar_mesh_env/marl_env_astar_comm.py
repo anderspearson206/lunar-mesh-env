@@ -23,7 +23,12 @@ from .marl_env_touched_reward import LunarRoverMeshTouchedRewardEnv
 class LunarRoverMeshAStarCommEnv(LunarRoverMeshTouchedRewardEnv):
 
     def _astar_threshold(self):
-        return (self.MAX_INCLINE_PER_STEP / max(1.0, self.MAX_DIST_PER_STEP)) * 0.9
+        # Must match algorithms.py::compute_path's max_incline=env.MAX_INCLINE_PER_STEP
+        # (the plain "astar" benchmark entry) so A*+comm-RL runs the same navigation
+        # planner as every other A*-based benchmark entry — previously this divided by
+        # MAX_DIST_PER_STEP and scaled by 0.9, giving a ~4.4x stricter incline limit
+        # than plain A*, which silently made goals_completed incomparable between them.
+        return self.MAX_INCLINE_PER_STEP
 
     def _compute_path(self, agent):
         start = (int(agent.x),      int(agent.y))

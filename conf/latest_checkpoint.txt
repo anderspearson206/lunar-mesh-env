@@ -1,0 +1,1 @@
+/home/paolo/ray_results/nav_only_epidemic_multimap_train0-9/PPO_lunar_mesh_nav_only_epidemic_v1_e9657_00000_0_2026-09-28_09-44-45/checkpoint_000002

@@ -28,6 +28,7 @@ class PayloadManager:
         self._ids = set()
         self.num_packets_generated = 0
         self.num_expired = 0
+        self.num_evicted_overflow = 0   # oldest-packet FIFO eviction to make room (buffer full)
         self.buffer_size = buffer_size
         self.payload_size = 0
 
@@ -125,6 +126,7 @@ class PayloadManager:
             old_packet = self.buffer.popleft()
             self._ids.discard(old_packet.packet_id)
             self.payload_size -= old_packet.size
+            self.num_evicted_overflow += 1
 
         packet.touched.add(self.id)
         self.buffer.append(packet)
@@ -137,6 +139,7 @@ class PayloadManager:
             packet = self.buffer.popleft()
             self._ids.discard(packet.packet_id)
             self.payload_size -= packet.size
+            self.num_evicted_overflow += 1
 
         packet = Packet(source=self.id, destination=destination, size=size,
                         time_to_live=time_to_live, gen_step=current_step,
@@ -152,7 +155,8 @@ class PayloadManager:
             "buffer_size": self.buffer_size,
             "payload_size": self.payload_size,
             "num_packets": len(self.buffer),
-            "num_packets_generated": self.num_packets_generated
+            "num_packets_generated": self.num_packets_generated,
+            "num_evicted_overflow": self.num_evicted_overflow,
         }
 
     def reset(self):
@@ -161,6 +165,7 @@ class PayloadManager:
         self.payload_size = 0
         self.num_packets_generated = 0
         self.num_expired = 0
+        self.num_evicted_overflow = 0
 
     def epidemic_forward(self, target: 'PayloadManager') -> list:
         """Copy all held packets to target that it does not already have.
@@ -193,4 +198,33 @@ class PayloadManager:
                 new_pkt.copies = give
                 target.receive_packet(new_pkt)
                 forwarded.append(packet.packet_id)
+        return forwarded
+
+    def spray_forward_rate_aware(self, target: 'PayloadManager',
+                                  data_rate_mbps: float, step_duration: float) -> list:
+        """Bandwidth-capped spray-and-wait: same half-split token logic as
+        spray_forward, under the same per-step bit budget send_packets_rate_aware
+        enforces for epidemic. Packets with copies == 1 are in wait mode and are
+        not forwarded here. Returns the list of packet ids forwarded.
+        """
+        import copy as _copy
+        limit_bits = data_rate_mbps * 1e6 * step_duration
+        bits_sent = 0
+        forwarded = []
+        for packet in self.buffer:
+            if bits_sent >= limit_bits:
+                break
+            if packet.copies <= 1:
+                continue
+            if packet.packet_id in target._ids:
+                continue
+            if (bits_sent + packet.size) > limit_bits:
+                break
+            give = packet.copies // 2
+            packet.copies -= give
+            new_pkt = _copy.copy(packet)
+            new_pkt.copies = give
+            target.receive_packet(new_pkt)
+            bits_sent += packet.size
+            forwarded.append(packet.packet_id)
         return forwarded

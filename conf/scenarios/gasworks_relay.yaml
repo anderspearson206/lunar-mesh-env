@@ -1,0 +1,31 @@
+# Gas Works relay scenario: both mushrs circle the hill at the same time, half a lap apart,
+# and the cube rover (rover_2) has no goals and no data of its own. It only positions itself
+# so the mushrs stay connected to the network (algorithm "relay", relay_planner.py).
+map: gasworks_terrain
+hm: DATA/radio_data_2/radio_data_2/hm/gasworks_terrain.npy
+num_agents: 3
+bs_pos: [130, 100]
+min_dbm_threshold: -100.0           # RSSI floor for a link to count as connected (default -82)
+# Data rate for links between min_dbm_threshold and -82 dBm (the 5.8 GHz table is 0 below -82, so
+# without this a -100 dBm "connection" carries no packets). PLACEHOLDER: replace with the rate
+# measured on the real radios at about -100 dBm.
+low_rate_mbps: 1.0
+path_mask: DATA/gasworks/asphalt_mask.npy
+free_min_height: 0.05               # relay targets/start stay out of the water
+relay_agents: [rover_2]
+# The relay starts in this box around the base station (x_min, x_max, y_min, y_max).
+agent_sectors:
+  rover_2: [120, 140, 90, 110]
+scripted:
+  rover_0:
+    route: [3, 6, 8, 7, 4, 3]       # loop around the hill
+    mode: loop
+    phase: 0.0
+    speed_scale: 1.0
+    goal_spacing: 40
+  rover_1:
+    route: [3, 6, 8, 7, 4, 3]       # same loop, same direction, half a lap behind
+    mode: loop
+    phase: 0.5
+    speed_scale: 1.0
+    goal_spacing: 40

@@ -1,0 +1,4 @@
+# MPC + MCTS: waypoint + prior, search every 5 steps.
+mcts:
+  inject: waypoint+prior
+  every: 5

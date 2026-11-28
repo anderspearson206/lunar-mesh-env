@@ -243,48 +243,7 @@ class MarlMeshDTNAgent(MarlAgent):
     def drop_expired_packets(self, time: float):
         self.payload_manager.drop_expired_packets(time)
     
-    def update_neighbors(self, 
-                        all_agents: List['MarlMeshAgent'], 
-                        width: float, 
-                        height: float, 
-                        dbm_thresh: float = -82, 
-                        frequency: str = '5.8'
-                       ) -> set['MarlMeshAgent']:
-        """
-        Updates the set of neighboring agents based on radio signal strength.
-        """
-        # get map centered at self
-        # map_a = self.radio_model.generate_map((self.x, self.y), frequency)
-        self.neighbors = set()
-        
-        # check signal strength to all other agents and add to neighbors if above threshold
-        for agent in all_agents:
-            if agent.ue_id == self.ue_id:
-                continue
-                
-            dbm = self.radio_model.get_signal_strength(self.x, self.y, agent.x, agent.y, frequency)
-            if dbm > dbm_thresh:
-                self.neighbors.add(agent)
-        
-        return self.neighbors
-
-    def update_bs_connection(self, 
-                             radio_model,
-                             width: float,
-                             height: float,
-                             dbm_thresh: float = -82.0,
-                             frequency: str = '5.8'
-                            ) -> bool:
-        """
-        Updates the connection status to the base station.
-        """
-
-        dbm = self.radio_model.get_signal_strength(self.base_station.x, self.base_station.y, self.x, self.y, frequency)
-
-        self.bs_connected = dbm > dbm_thresh
-        return self.bs_connected
-        
-    def get_local_observation(self, 
+    def get_local_observation(self,
                               all_agents: List['MarlMeshAgent']) -> Dict[str, np.ndarray]:
         """
         returns the local observation dictionary for the agent.

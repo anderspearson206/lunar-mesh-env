@@ -1,0 +1,4 @@
+# MPC + MCTS: waypoint + prior, search every step (the playground's best config).
+mcts:
+  inject: waypoint+prior
+  every: 1

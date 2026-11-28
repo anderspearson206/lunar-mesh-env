@@ -9,6 +9,7 @@ from gymnasium import spaces
 from pettingzoo import ParallelEnv
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
+import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
@@ -21,24 +22,35 @@ from .radio_model_nn import RadioMapModelNN
 
 
 def _load_config():
-    """conf/config.yaml, with {} as fallback when the file is missing so
-    behavior is unchanged (all callers below supply their own defaults)."""
-    config_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "conf", "config.yaml"
-    )
-    if not os.path.exists(config_path):
-        return {}
-    with open(config_path) as f:
-        return yaml.safe_load(f) or {}
+    """conf/config.yaml, with {} as fallback when the file is missing so behavior is
+    unchanged (all callers below supply their own defaults). Also merges in
+    conf/planner/ppo.yaml under the `ppo` key, mirroring
+    lunar_mesh_env.algorithms.load_config() — duplicated here (not imported) since
+    algorithms.py imports LunarRoverMeshEnv from this module's package, so importing
+    it back from here would be circular."""
+    conf_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "conf")
+    config_path = os.path.join(conf_dir, "config.yaml")
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            config = yaml.safe_load(f) or {}
+    else:
+        config = {}
+    ppo_path = os.path.join(conf_dir, "planner", "ppo.yaml")
+    if os.path.exists(ppo_path):
+        with open(ppo_path) as f:
+            config["ppo"] = yaml.safe_load(f) or {}
+    return config
 
 
 _config = _load_config()
 _dtn_cfg = _config.get("dtn", {})
+_reward_cfg = _config.get("ppo", {}).get("rewards", {})
 
 PACKET_SIZE_BITS = _dtn_cfg.get("packet_size_bits", 10000000)
 BURST_SIZE_MBITS = _dtn_cfg.get("burst_size_mbits", 10.0)         # A "science event" generates 50 Mb of data
 TELEMETRY_RATE_MBPS = _dtn_cfg.get("telemetry_rate_mbps", 10.0)   # Default background data rate, in Mbps
 BURST_PROBABILITY = _dtn_cfg.get("burst_probability", 0.0)
+BUFFER_CAPACITY_BITS = _dtn_cfg.get("buffer_capacity_bits", 100*1024**3)   # per-rover DTN buffer, in bits
 
 def set_seed(seed=42):
     """Sets all possible seeds for reproducibility."""
@@ -63,18 +75,52 @@ class LunarRoverMeshEnv(ParallelEnv):
                  render_mode=None,
                  num_goals = 1000,
                  packet_mode = 'boolean',
-                 buffer_capacity_bits = 100*1024**3, # 100 GB buffer capacity
+                 buffer_capacity_bits = BUFFER_CAPACITY_BITS,
                  data_rate_mbps = TELEMETRY_RATE_MBPS,
                  routing_protocol: str = 'none',
                  spray_copies: int = 4,
-                 routing_bw_limit: bool = False,
+                 routing_bw_limit: bool = True,
                  seed=206,
-                 seed_pool=None):
+                 seed_pool=None,
+                 sector_restricted: bool = False,
+                 min_dbm_threshold: float = None,
+                 agent_sectors: dict = None,
+                 bs_pos: tuple = None,
+                 burst_probability: float = None,
+                 burst_size_mbits: float = None,
+                 scripted_paths: dict = None,
+                 free_mask: np.ndarray = None,
+                 relay_agents=None):
 
         self.render_mode = render_mode
         self.hm_path = hm_path
         self.radio_model = radio_model
         self.radio_bias = radio_bias
+        self.sector_restricted = sector_restricted
+        # Explicit per-agent (x_min,x_max,y_min,y_max) override — e.g. "confine this
+        # rover to a named crater region" rather than an auto-computed equal strip.
+        # Takes precedence over sector_restricted's own strip computation below.
+        self._agent_sectors_override = agent_sectors
+        # Fixed base-station position (skips reset()'s random uniform placement) —
+        # e.g. "place the BS far from a specific rover's confined region."
+        self.bs_pos_override = bs_pos
+        # agent_id -> path_graph.ScriptedRoute: those rovers ignore their actions and
+        # follow the route at a fixed speed (e.g. "mushrs" confined to asphalt), with
+        # goals along the route. Everyone else is planned as usual.
+        self.scripted_paths = dict(scripted_paths or {})
+        self.scripted_agents = frozenset(self.scripted_paths)
+        # Optional (H, W) bool: start/goal sampling for free-roaming rovers only lands
+        # on True pixels (e.g. not on water). Movement is not restricted by it.
+        self.free_mask = free_mask
+        # Rovers with no goals and no data of their own: they just carry/forward the others'
+        # packets (a pure relay). Their start is sampled in their sector (no start/goal
+        # separation), they never complete goals, and generate no packets, so
+        # packets_generated / delivery_ratio then refer to the other rovers' traffic only.
+        self.relay_agents = frozenset(relay_agents or ())
+        # conf/config.yaml's dtn.burst_probability, overridable per-instance (e.g. a
+        # scenario that wants bursty traffic on regardless of the shared config default).
+        self.BURST_PROBABILITY = burst_probability if burst_probability is not None else BURST_PROBABILITY
+        self.BURST_SIZE_MBITS = burst_size_mbits if burst_size_mbits is not None else BURST_SIZE_MBITS
         self.num_goals = num_goals
         self.packet_mode = packet_mode
         self.seed = seed
@@ -100,6 +146,32 @@ class LunarRoverMeshEnv(ParallelEnv):
         # restricts movement on steep inclines
         self.MAX_INCLINE_PER_STEP = self.MAX_DIST_PER_STEP*0.25
 
+        # A*'s pure-pursuit path follower (heuristic_move_action) can lock into a
+        # stable back-and-forth limit cycle: its fixed lookahead radius picks a
+        # different path node as the steering target depending on which side of the
+        # radius boundary the agent's (oscillating) position falls on, while the
+        # path-trim step in _handle_movement_step never advances past a node that
+        # keeps testing as "closest" to both oscillating positions. Net effect: valid
+        # moves, zero net progress, nav_path never recomputed (it's never empty). If
+        # distance-to-goal hasn't improved in this many steps, force a fresh replan.
+        self.STAGNATION_REPLAN_STEPS = 10
+
+        # heuristic_move_action's pure-pursuit lookahead target distance. Was a bare
+        # 1.5x literal — close enough to MAX_DIST_PER_STEP (one step) that consecutive
+        # positions can straddle the cutoff for the same pair of path nodes on
+        # successive calls, flipping the selected target between "behind" and "ahead"
+        # and producing a stable back-and-forth oscillation (see STAGNATION_REPLAN_STEPS
+        # comment — that's a mitigation for this; this constant is a first attempt at
+        # addressing the root cause by looking further ahead, so a single step's worth
+        # of position change is a smaller fraction of the lookahead distance).
+        self.PURSUIT_LOOKAHEAD_RADIUS = self.MAX_DIST_PER_STEP * 3.0
+
+        # move-command pairs that exactly undo each other (N<->S, W<->E, NE<->SW,
+        # NW<->SE) — used by heuristic_move_action's fallback search to avoid
+        # resolving two adjacent terrain-constrained positions into a stable
+        # back-and-forth reversal (see check_order comment there).
+        self.OPPOSITE_MOVE = {1: 2, 2: 1, 3: 4, 4: 3, 5: 8, 6: 7, 7: 6, 8: 5}
+
         # precomputed displacements for actions 1-8 (N S W E NE NW SE SW)
         # all unit directions scaled by MAX_DIST_PER_STEP
         _s = self.MAX_DIST_PER_STEP
@@ -108,34 +180,43 @@ class LunarRoverMeshEnv(ParallelEnv):
         self._move_dy = np.array([_s, -_s, 0., 0.,  _d,  _d, -_d, -_d])
 
 
-        # Energy & Rewards
+        # Energy & Rewards. Values are conf/planner/ppo.yaml's `rewards:` section
+        # (only PPO reads them; A*/MPPI/random still compute rewards each step but
+        # ignore the values), with these literals as fallback if that file is missing.
+        r = _reward_cfg
         self.START_ENERGY = 5000000.0
-        self.COST_MOVE_PER_STEP = 5.0
-        self.COST_TX_5G_PER_STEP = 0.0
-        self.COST_TX_415_PER_STEP = 0.0
-        self.COST_IDLE_PER_STEP = 0.1
+        self.COST_MOVE_PER_STEP = r.get("cost_move_per_step", 5.0)
+        self.COST_TX_5G_PER_STEP = r.get("cost_tx_5g_per_step", 0.0)
+        self.COST_TX_415_PER_STEP = r.get("cost_tx_415_per_step", 0.0)
+        self.COST_IDLE_PER_STEP = r.get("cost_idle_per_step", 0.1)
         self.EP_MAX_TIME = 20000
-        self.MIN_DBM_THRESHOLD = -82.0 # look at get_throughput_rss() in radio_model_nn.py
-        # Reward Config
-        self.REWARD_PEER_LINK = 1.0 #Not used
-        self.REWARD_BS_LINK = 15.0
+        # conf/config.yaml's min_dbm_threshold — look at get_throughput_rss() in
+        # radio_model_nn.py for where this value comes from. The constructor arg lets
+        # a caller override it per-env-instance (e.g. examples/benchmark.py's
+        # --min-dbm-threshold) without touching the shared config file.
+        self.MIN_DBM_THRESHOLD = (min_dbm_threshold if min_dbm_threshold is not None
+                                  else _config.get("min_dbm_threshold", -82.0))
+        # Per-step reward for holding a live link to any peer rover (agent.neighbors
+        # non-empty), symmetric to REWARD_BS_LINK below but for rover-to-rover links.
+        self.REWARD_PEER_LINK = r.get("reward_peer_link", 1.0)
+        self.REWARD_BS_LINK = r.get("reward_bs_link", 15.0)
         self.TELEMETRY_RATE_MBPS = data_rate_mbps
-        # The rovers know how to reach the goal (preset path)
-        # but since we allow them to leave the path for comms, 
-        # we need to reward them for arriving.
-        self.REWARD_GOAL_ARRIVAL = 100.0
-        self.REWARD_DIST_SCALE = 2.0
-        self.PENALTY_FAIL = -0.1
-        self.PENALTY_INVALID_MOVE = -1.0
-        # Coverage reward: agents earn this per newly illuminated pixel (signal >= threshold).
-        # The coverage map starts from the BS radio map so only rover-added coverage counts.
-        self.REWARD_COVERAGE_PER_PIXEL = 0 #0.002
+        self.REWARD_GOAL_ARRIVAL = r.get("reward_goal_arrival", 100.0)
+        self.REWARD_DIST_SCALE = r.get("reward_dist_scale", 2.0)
+        # Only used by LunarRoverMeshTouchedRewardEnv and its subclasses (touched-based
+        # relay credit) — harmless no-op for every other env, but config-driven here
+        # (rather than a class attribute override on TouchedRewardEnv) so it's tunable
+        # the same way as every other reward weight.
+        self.REWARD_RELAY = r.get("reward_relay", 10.0)
+        self.PENALTY_FAIL = r.get("penalty_fail", -0.1)
+        self.PENALTY_INVALID_MOVE = r.get("penalty_invalid_move", -1.0)
+        self.REWARD_COVERAGE_PER_PIXEL = r.get("reward_coverage_per_pixel", 0.0)
 
         # DTN config
         self.PACKET_GEN_PROB = 0.5
-        self.REWARD_PACKET_DELIVERY = 0.0 #0.4
-        self.REWARD_LOW_BUFFER = 0.0  # per-step reward × (1 - buffer_fill); 0 = disabled
-        self.PENALTY_BUFFER_OVERFLOW = 0 #-5.0
+        self.REWARD_PACKET_DELIVERY = r.get("reward_packet_delivery", 0.0)
+        self.REWARD_LOW_BUFFER = r.get("reward_low_buffer", 0.0)  # per-step reward × (1 - buffer_fill); 0 = disabled
+        self.PENALTY_BUFFER_OVERFLOW = r.get("penalty_buffer_overflow", 0.0)
         self.routing_protocol = routing_protocol  # 'none' | 'epidemic' | 'spray_and_wait'
         self.spray_copies = spray_copies
         self.routing_bw_limit = routing_bw_limit
@@ -156,9 +237,27 @@ class LunarRoverMeshEnv(ParallelEnv):
             
             
         # Agent set up
-        # petting zoo style 
+        # petting zoo style
         self.possible_agents = [f"rover_{i}" for i in range(num_agents)]
         self.agents = self.possible_agents[:]
+
+        # CADRE-style sector restriction: each rover is confined to its own vertical
+        # strip of the map (equal-width, full height) for both its start position and
+        # every goal it's ever assigned — it never explores outside its own sector.
+        # Off by default (full-map sampling, existing behavior unchanged). agent_sectors
+        # maps agent_id -> (x_min, x_max, y_min, y_max); _sector_bounds(agent_id) is the
+        # single place reset()/goal-reassignment read from, so turning this off just
+        # means every agent's bounds are the full map.
+        if self._agent_sectors_override is not None:
+            self.agent_sectors = dict(self._agent_sectors_override)
+        elif self.sector_restricted:
+            sector_width = self.width / num_agents
+            self.agent_sectors = {
+                aid: (i * sector_width, (i + 1) * sector_width, 0.0, self.height)
+                for i, aid in enumerate(self.possible_agents)
+            }
+        else:
+            self.agent_sectors = {}
         # this capacity is unreasonably large to avoid overflow and test 
         # data rate.
         self.buffer_capacity_bits = buffer_capacity_bits
@@ -191,6 +290,7 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.agent_rss_history = {aid: [] for aid in self.possible_agents}
         self.total_energy_consumed_step = 0.0
         self.bs_radio_map = self.radio_model.generate_map((self.base_station.x, self.base_station.y), '5.8') if self.radio_model else None
+        self._bs_radio_map_uplink_cache = None
         # Pygame
         self.window = None
         self.clock = None
@@ -204,6 +304,16 @@ class LunarRoverMeshEnv(ParallelEnv):
         )
 
     @property
+    def packets_evicted_overflow(self):
+        """Total packets evicted (oldest-first) to make room in a full buffer,
+        across all agents -- distinct from TTL expiry (num_expired): this is data
+        lost specifically because generation/relay outpaced buffer capacity."""
+        return sum(
+            self.agent_map[aid].payload_manager.num_evicted_overflow
+            for aid in self.possible_agents if aid in self.agent_map
+        )
+
+    @property
     def unique_packets_rcvd(self):
         """Total unique packets received by the base station."""
         return len(self.base_station.packets_received)
@@ -213,6 +323,17 @@ class LunarRoverMeshEnv(ParallelEnv):
         """Total raw packets (including duplicates) received by base station."""
         return self.base_station.num_packets_received
     
+    def _sector_bounds(self, agent_id):
+        """(x_min, x_max, y_min, y_max) this agent's start position and goals must
+        stay within. The full map when sector_restricted is off."""
+        return self.agent_sectors.get(agent_id, (0.0, self.width, 0.0, self.height))
+
+    def _is_free(self, x, y):
+        """True if (x, y) is an allowed start/goal location (always, with no free_mask)."""
+        if self.free_mask is None:
+            return True
+        return bool(self.free_mask[int(np.clip(y, 0, self.height - 1)), int(np.clip(x, 0, self.width - 1))])
+
     def reset(self, seed=None, options=None):
         # Explicit seed wins; otherwise draw a fresh one from seed_pool (if set)
         # so each episode's spawn/goal layout varies instead of being frozen.
@@ -234,13 +355,19 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.mission_done = {aid: False for aid in self.possible_agents}
         
         # randomly place bs — use seeded local RNG so position is reproducible per seed
+        # (skipped entirely when bs_pos_override is set, e.g. "place the BS far from
+        # a specific rover's confined region" for a deliberately constructed scenario)
         rng_env = np.random.RandomState(self.seed)
-        new_bs_x, new_bs_y = rng_env.uniform(0, self.width, size=(2,))
+        if self.bs_pos_override is not None:
+            new_bs_x, new_bs_y = self.bs_pos_override
+        else:
+            new_bs_x, new_bs_y = rng_env.uniform(0, self.width, size=(2,))
         self.base_station.x = new_bs_x
         self.base_station.y = new_bs_y
         self.base_station.reset()
 
         self.bs_radio_map = self.radio_model.generate_map((self.base_station.x, self.base_station.y), '5.8')
+        self._bs_radio_map_uplink_cache = None  # invalidate -- BS moved, lazily recomputed on next access
 
         # Coverage map: running max of dBm seen at each pixel from any agent radio map.
         # Seeded with BS coverage so rovers are only rewarded for extending beyond the BS.
@@ -263,26 +390,64 @@ class LunarRoverMeshEnv(ParallelEnv):
             agent.nav_path = []
             agent.reset_dtn_state()
             agent_rng = np.random.RandomState(self.seed + i)
+            x_min, x_max, y_min, y_max = self._sector_bounds(agent_id)
+            if agent_id in self.relay_agents:
+                for _ in range(100):
+                    cx, cy = agent_rng.uniform(x_min, x_max), agent_rng.uniform(y_min, y_max)
+                    if self._is_free(cx, cy):
+                        break
+                agent.x, agent.y = cx, cy
+                agent.goal_x, agent.goal_y = cx, cy
+                continue
             max_retries = 100
+            best = None   # (dist, x, y, gx, gy) — fallback if no candidate clears 50.0
             for _ in range(max_retries):
-                candidate_x = agent_rng.uniform(0, self.width)
-                candidate_y = agent_rng.uniform(0, self.height)
-                gx = agent_rng.uniform(0, self.width)
-                gy = agent_rng.uniform(0, self.height)
+                candidate_x = agent_rng.uniform(x_min, x_max)
+                candidate_y = agent_rng.uniform(y_min, y_max)
+                gx = agent_rng.uniform(x_min, x_max)
+                gy = agent_rng.uniform(y_min, y_max)
+                if not (self._is_free(candidate_x, candidate_y) and self._is_free(gx, gy)):
+                    continue
                 dist = np.sqrt((gx - candidate_x)**2 + (gy - candidate_y)**2)
+                if best is None or dist > best[0]:
+                    best = (dist, candidate_x, candidate_y, gx, gy)
                 if dist > 50.0:
                     agent.x, agent.y = candidate_x, candidate_y
                     agent.goal_x, agent.goal_y = gx, gy
                     break
+            else:
+                if best is None:
+                    raise RuntimeError(f"{agent_id}: no free start/goal found in {self._sector_bounds(agent_id)}")
+                # Sector too small for any start/goal pair to clear 50.0 units apart
+                # (e.g. a box whose diagonal is itself < 50) — every single-rejection-
+                # sampling pass above returned without `break`, so agent.x/.y would
+                # otherwise be left at their __init__ default (0.0, 0.0), silently
+                # placing the rover far outside its own sector. Use the best (largest
+                # separation found) candidate instead of leaving the position unset.
+                dist, candidate_x, candidate_y, gx, gy = best
+                agent.x, agent.y = candidate_x, candidate_y
+                agent.goal_x, agent.goal_y = gx, gy
+                print(f"Warning: {agent_id}'s sector {self._sector_bounds(agent_id)} is too small "
+                     f"for a 50.0-unit start/goal separation (best found: {dist:.1f}) — "
+                     f"using the best candidate found instead of the default (0,0).")
                     
+        for agent_id, route in self.scripted_paths.items():
+            agent = self.agent_map[agent_id]
+            agent._script_s, agent._script_goal_s = route.start_s, route.start_s + route.goal_spacing
+            agent.x, agent.y = route.point_at(route.start_s)
+            agent.goal_x, agent.goal_y = route.point_at(agent._script_goal_s)
+
         # initial radio cache update
         self.radio_model.generate_map_batch([(self.agent_map[a].x, self.agent_map[a].y) for a in self.agents], '5.8')
 
-        # get connection list
-        for agent_id in self.agents:
-            agent = self.agent_map[agent_id]
-            agent.update_neighbors(list(self.agent_map.values()), self.width, self.height)
-            agent.update_bs_connection(self.radio_model, self.width, self.height)
+        # Neighbors + bs_connected for the initial observation. Uses the same vectorized
+        # lookup as every step() (agent-as-transmitter convention) instead of the older
+        # per-agent update_neighbors()/update_bs_connection() (which computed bs_connected
+        # with the opposite, BS-as-transmitter convention) — the radio model is measurably
+        # non-reciprocal (~8 dB mean difference between directions), so the two conventions
+        # disagreed on the boolean for roughly 1 in 6 random positions, making step 0 of
+        # every episode inconsistent with the rest of it.
+        self._update_connectivity_batch()
 
         observations = {a: self._get_obs(a) for a in self.agents}
         infos = {a: {} for a in self.agents}
@@ -331,6 +496,8 @@ class LunarRoverMeshEnv(ParallelEnv):
             agent = self.agent_map[agent_id]
             if agent.energy > 0 and agent.bs_connected:
                 rewards[agent_id] += self.REWARD_BS_LINK
+            if agent.energy > 0 and agent.neighbors:
+                rewards[agent_id] += self.REWARD_PEER_LINK
 
         # metrics and cleanup
         global_truncate = self.sim_time >= self.EP_MAX_TIME
@@ -362,12 +529,12 @@ class LunarRoverMeshEnv(ParallelEnv):
             if agent.energy <= 0:
                 terminations[agent_id] = True
             truncations[agent_id] = global_truncate
-            infos[agent_id].update({"energy": agent.energy, "pos": (agent.x, agent.y)})
-
-        infos[agent_id].update({
-            "mission_completed": self.mission_done[agent_id],
-            "goals_reached": self.agent_goals_completed[agent_id]
-        })
+            infos[agent_id].update({
+                "energy": agent.energy,
+                "pos": (agent.x, agent.y),
+                "mission_completed": self.mission_done[agent_id],
+                "goals_reached": self.agent_goals_completed[agent_id],
+            })
         
         # record movement actions taken this step into per-agent history
         for agent_id in active_this_step:
@@ -383,6 +550,44 @@ class LunarRoverMeshEnv(ParallelEnv):
         return observations, rewards, terminations, truncations, infos
 
 
+
+    @property
+    def bs_radio_map_uplink(self) -> np.ndarray:
+        """Companion to bs_radio_map, in the opposite direction: signal received AT the
+        base station as a function of WHERE an agent (transmitter) stands, vs.
+        bs_radio_map's BS-transmits-outward convention. generate_map() only supports
+        TX-fixed/RX-varying, so this bypasses it (same as _update_connectivity_batch)
+        and reads self.radio_model.maps directly — meaning the calibration offset must
+        be applied here too. Used by astar_cfg's radio_direction="uplink" (compute_path
+        in algorithms.py) and debug_visualizer.py's "Uplink (BS)" view to make
+        radio-weighted A* optimize the same direction that bs_connected/bs_connected_frac
+        actually measure (agent-as-TX, BS-as-RX), unlike the default bs_radio_map
+        (BS-as-TX), which the radio model's non-reciprocity means isn't the same thing.
+
+        Lazily computed and cached per episode (invalidated in __init__/reset, see
+        _bs_radio_map_uplink_cache), NOT eager: the underlying read is a scattered,
+        strided slice across the full 256x256x256x256 mmapped array (one value from
+        each of 65536 different TX-position slabs, see the module's uplink-map
+        investigation), which is near-instant on a warm page cache but pathologically
+        slow — tens of seconds — on a cold one (effectively random-access I/O across an
+        8.6 GB file). Almost nothing reads this attribute (only the two uses named
+        above), so computing it unconditionally on every single env construction/reset
+        — which it did before this became a property — was a severe, almost always
+        wasted cost; confirmed directly: multi-map DQN training that round-robins
+        through many never-before-touched map files, each paying that cold-cache
+        penalty once per worker, went from ~33 min/300-iter to a projected ~29 hours
+        for the exact same job once this was being computed eagerly."""
+        if self._bs_radio_map_uplink_cache is None:
+            self._bs_radio_map_uplink_cache = self._compute_bs_radio_map_uplink()
+        return self._bs_radio_map_uplink_cache
+
+    def _compute_bs_radio_map_uplink(self) -> np.ndarray:
+        if self.radio_model is None:
+            return None
+        bx = int(round(float(np.clip(self.base_station.x, 0, self.width  - 1))))
+        by = int(round(float(np.clip(self.base_station.y, 0, self.height - 1))))
+        return (self.radio_model.maps[:, :, by, bx].astype(np.float32)
+                + self.radio_model.calibration_offset_db)
 
     def _update_connectivity_batch(self) -> np.ndarray:
         """
@@ -401,10 +606,14 @@ class LunarRoverMeshEnv(ParallelEnv):
         by = int(round(float(np.clip(self.base_station.y, 0, self.height - 1))))
 
         # conn[i, j] = RSSI at agent i from TX at agent j  (N×N batch lookup)
+        # Reads self.radio_model.maps directly (bypassing get_signal_strength/
+        # generate_map), so the field calibration offset (RadioMapModelNN.__init__'s
+        # calibration_offset_db) must be applied here too, not just in those methods.
+        cal = self.radio_model.calibration_offset_db
         conn    = self.radio_model.maps[ay[np.newaxis, :], ax[np.newaxis, :],
-                                        ay[:, np.newaxis], ax[:, np.newaxis]].astype(np.float32)
+                                        ay[:, np.newaxis], ax[:, np.newaxis]].astype(np.float32) + cal
         # bs_rssi[i] = RSSI at BS from TX at agent i
-        bs_rssi = self.radio_model.maps[ay, ax, by, bx].astype(np.float32)
+        bs_rssi = self.radio_model.maps[ay, ax, by, bx].astype(np.float32) + cal
 
         connected = conn    > self.MIN_DBM_THRESHOLD   # (n, n) bool
         bs_conn   = bs_rssi > self.MIN_DBM_THRESHOLD   # (n,)   bool
@@ -502,14 +711,25 @@ class LunarRoverMeshEnv(ParallelEnv):
                     sent_id = agent.send_packet(targets_to_send, self.sim_time)
                     if sent_id is not None:
                         for t in targets_to_send:
+                            dr = self.radio_model.get_throughput_pos(agent.x, agent.y, t.x, t.y)
                             self.packet_tx_log.append(
-                                {"sender": agent_id, "target": t.id, "packet_id": sent_id})
+                                {"sender": agent_id, "target": t.id, "packet_id": sent_id,
+                                 "datarate_mbps": dr})
                 else:
                     for target in targets_to_send:
+                        # Recomputed here (send_packets_to_target already computes the same
+                        # value internally for its own bandwidth cap, but doesn't return it)
+                        # purely so tx_log carries the EXACT datarate/positions actually used
+                        # for this transfer -- communication runs before movement each step,
+                        # so by the time a post-step snapshot is captured, the agent may have
+                        # already moved and its live datarate would no longer match what was
+                        # used here, silently distorting any utilization computed from it.
+                        dr = self.radio_model.get_throughput_pos(agent.x, agent.y, target.x, target.y)
                         sent_ids = agent.send_packets_to_target(target, self.STEP_LENGTH, self.sim_time)
                         for pid in sent_ids:
                             self.packet_tx_log.append(
-                                {"sender": agent_id, "target": target.id, "packet_id": pid})
+                                {"sender": agent_id, "target": target.id, "packet_id": pid,
+                                 "datarate_mbps": dr})
                 delivered_now = self.base_station.num_packets_received - pre_delivery
                 rewards[agent_id] += delivered_now * self.REWARD_PACKET_DELIVERY
                 
@@ -519,20 +739,24 @@ class LunarRoverMeshEnv(ParallelEnv):
                
     
             # random packet generation
+            if agent_id in self.relay_agents:
+                continue
             if self.packet_mode == 'boolean':
                 if np.random.rand() < self.PACKET_GEN_PROB and not self.mission_done.get(agent_id, False):
-                    agent.generate_packet(size=10, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time)
+                    agent.generate_packet(size=10, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time,
+                                          spray_copies=spray_copies)
             else:
                 # constant amount
                 bits_needed = self.TELEMETRY_RATE_MBPS * self.STEP_LENGTH * 1e6
                 num_telemetry = int(bits_needed / PACKET_SIZE_BITS)
                 
                 for _ in range(num_telemetry):
-                    agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time)
+                    agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time,
+                                          spray_copies=spray_copies)
 
                 # science burst (simulating finding area of interest and generating large amounts of data)
-                if np.random.rand() < BURST_PROBABILITY:
-                    bits_burst = BURST_SIZE_MBITS * 1e6
+                if np.random.rand() < self.BURST_PROBABILITY:
+                    bits_burst = self.BURST_SIZE_MBITS * 1e6
                     num_burst = int(bits_burst / PACKET_SIZE_BITS)
                     
                     dtn_state = agent.payload_manager.get_state()
@@ -542,7 +766,8 @@ class LunarRoverMeshEnv(ParallelEnv):
                     
                     if packets_to_gen > 0:
                         for _ in range(packets_to_gen):
-                            agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time)
+                            agent.generate_packet(size=PACKET_SIZE_BITS, time_to_live=self.PACKET_TTL, destination="BS_0", time=self.sim_time,
+                                                  spray_copies=spray_copies)
                             
         return actions, rewards, infos
 
@@ -568,9 +793,14 @@ class LunarRoverMeshEnv(ParallelEnv):
                     continue
                 seen_pairs.add(pair)
 
+                # Computed once regardless of routing_bw_limit, symmetric both directions
+                # (same physical link) -- also recorded into tx_log below so utilization
+                # display uses the datarate actually in effect at transfer time, not one
+                # reconstructed later from a post-movement snapshot (see the analogous
+                # comment on the RL-send path above).
+                dr = self.radio_model.get_throughput_pos(agent.x, agent.y, neighbor.x, neighbor.y)
                 if self.routing_protocol == 'epidemic':
                     if self.routing_bw_limit:
-                        dr = self.radio_model.get_throughput_pos(agent.x, agent.y, neighbor.x, neighbor.y)
                         sent_a = agent.payload_manager.send_packets_rate_aware(
                             neighbor, neighbor.payload_manager._ids, dr, self.STEP_LENGTH, self.sim_time)
                         sent_b = neighbor.payload_manager.send_packets_rate_aware(
@@ -579,15 +809,23 @@ class LunarRoverMeshEnv(ParallelEnv):
                         sent_a = agent.payload_manager.epidemic_forward(neighbor.payload_manager)
                         sent_b = neighbor.payload_manager.epidemic_forward(agent.payload_manager)
                 elif self.routing_protocol == 'spray_and_wait':
-                    sent_a = agent.payload_manager.spray_forward(neighbor.payload_manager)
-                    sent_b = neighbor.payload_manager.spray_forward(agent.payload_manager)
+                    if self.routing_bw_limit:
+                        sent_a = agent.payload_manager.spray_forward_rate_aware(
+                            neighbor.payload_manager, dr, self.STEP_LENGTH)
+                        sent_b = neighbor.payload_manager.spray_forward_rate_aware(
+                            agent.payload_manager, dr, self.STEP_LENGTH)
+                    else:
+                        sent_a = agent.payload_manager.spray_forward(neighbor.payload_manager)
+                        sent_b = neighbor.payload_manager.spray_forward(agent.payload_manager)
                 else:
                     sent_a, sent_b = [], []
 
                 self.packet_tx_log.extend(
-                    {"sender": agent.id, "target": neighbor.id, "packet_id": pid} for pid in sent_a)
+                    {"sender": agent.id, "target": neighbor.id, "packet_id": pid, "datarate_mbps": dr}
+                    for pid in sent_a)
                 self.packet_tx_log.extend(
-                    {"sender": neighbor.id, "target": agent.id, "packet_id": pid} for pid in sent_b)
+                    {"sender": neighbor.id, "target": agent.id, "packet_id": pid, "datarate_mbps": dr}
+                    for pid in sent_b)
                 if sent_a:
                     self.custom_links[(agent, neighbor)] = 'green'
                 if sent_b:
@@ -599,18 +837,39 @@ class LunarRoverMeshEnv(ParallelEnv):
         for agent in active:
             agent.network_state[agent.id].update(agent.payload_manager._ids)
 
-        # Deliver everything to BS whenever directly connected
+        # Deliver to BS whenever directly connected -- capped by the link's
+        # per-step bit budget when routing_bw_limit (same cap peer hops use
+        # above), uncapped (whole buffer at once) otherwise. Deliberately keeps
+        # the existing re-announce-every-connected-step semantics either way
+        # (packets already at the BS are still (re)sent, counted as duplicates
+        # by BaseStation.receive_packet) -- capping only limits how MANY of the
+        # buffer's packets fit in one step's budget, it doesn't add dedup-aware
+        # skipping the way send_packets_rate_aware's peer-to-peer cap does.
         for agent in active:
             if not agent.bs_connected:
                 continue
             pre = self.base_station.num_packets_received
-            buffer_snapshot = list(agent.payload_manager.buffer)
+            # Computed regardless of routing_bw_limit -- recorded into tx_log below for
+            # the same stale-snapshot reason as the two transfer sites above.
+            dr = self.radio_model.get_throughput_pos(
+                agent.x, agent.y, self.base_station.x, self.base_station.y)
+            if self.routing_bw_limit:
+                limit_bits = dr * 1e6 * self.STEP_LENGTH
+                bits_sent = 0
+                buffer_snapshot = []
+                for packet in agent.payload_manager.buffer:
+                    if bits_sent + packet.size > limit_bits:
+                        break
+                    buffer_snapshot.append(packet)
+                    bits_sent += packet.size
+            else:
+                buffer_snapshot = list(agent.payload_manager.buffer)
             for packet in buffer_snapshot:
                 is_dup = packet.packet_id in self.base_station.packets_received
                 self.base_station.receive_packet(packet, self.sim_time)
                 self.packet_tx_log.append({
                     "sender": agent.id, "target": self.base_station.id,
-                    "packet_id": packet.packet_id, "duplicate": is_dup,
+                    "packet_id": packet.packet_id, "duplicate": is_dup, "datarate_mbps": dr,
                 })
             if buffer_snapshot:
                 self.custom_links[(agent, self.base_station)] = 'cyan'
@@ -621,14 +880,16 @@ class LunarRoverMeshEnv(ParallelEnv):
     def _handle_movement_step(self, actions, rewards, infos):
         for agent_id, action in actions.items():
             agent = self.agent_map[agent_id]
-            
-            
-            if agent.nav_path and len(agent.nav_path) > 1:
-                search_window = agent.nav_path[:15] 
-                dists = [np.sqrt((n[0]-agent.x)**2 + (n[1]-agent.y)**2) for n in search_window]
-                closest_idx = np.argmin(dists)
-                if closest_idx > 0:
-                    agent.nav_path = agent.nav_path[closest_idx:]
+
+            if agent_id in self.scripted_agents:
+                self._advance_scripted(agent_id, rewards, infos)
+                continue
+
+            # nav_path trimming now happens inside heuristic_move_action, driven by a
+            # monotonic cursor instead of a fresh nearest-point search every call (see
+            # PURSUIT_LOOKAHEAD_RADIUS comment) — a nearest-point trim here could pick
+            # index 0 again on the very next call if the agent's position oscillates,
+            # which was the root cause of a stable back-and-forth limit cycle.
 
             prev_dist = np.sqrt((agent.goal_x - agent.x)**2 + (agent.goal_y - agent.y)**2)
             
@@ -682,6 +943,10 @@ class LunarRoverMeshEnv(ParallelEnv):
             agent.energy -= step_energy
             self.total_energy_consumed_step += step_energy
 
+            if agent_id in self.relay_agents:
+                infos[agent_id]['task_complete'] = False
+                continue
+
             # rewards and arrival logic
             curr_dist = np.sqrt((agent.goal_x - agent.x)**2 + (agent.goal_y - agent.y)**2)
             dist_delta = prev_dist - curr_dist
@@ -702,22 +967,87 @@ class LunarRoverMeshEnv(ParallelEnv):
                     agent.goal_x, agent.goal_y = agent.x, agent.y 
                 else:
                     rng = np.random.RandomState(self.seed + self.agent_goals_completed[agent_id] + int(agent_id[-1]) * self.num_goals * 2)
+                    x_min, x_max, y_min, y_max = self._sector_bounds(agent_id)
+                    best = None   # (dist, gx, gy) — fallback if no candidate clears 25.0
                     for _ in range(100):
-                        gx = rng.uniform(0, self.width)
-                        gy = rng.uniform(0, self.height)
+                        gx = rng.uniform(x_min, x_max)
+                        gy = rng.uniform(y_min, y_max)
+                        if not self._is_free(gx, gy):
+                            continue
                         dist = np.sqrt((gx - agent.x)**2 + (gy - agent.y)**2)
+                        if best is None or dist > best[0]:
+                            best = (dist, gx, gy)
                         if dist > 25.0:
                             agent.goal_x = gx
                             agent.goal_y = gy
                             agent.nav_path = []
                             break
+                    else:
+                        if best is None:
+                            raise RuntimeError(f"{agent_id}: no free goal found in {self._sector_bounds(agent_id)}")
+                        # Sector too small/agent too centered for any goal candidate to
+                        # clear 25.0 units away — same silent-stale-goal failure mode as
+                        # reset()'s start/goal sampling; use the best candidate found.
+                        dist, gx, gy = best
+                        agent.goal_x = gx
+                        agent.goal_y = gy
+                        agent.nav_path = []
+                        print(f"Warning: {agent_id}'s sector {self._sector_bounds(agent_id)} is too small "
+                             f"for a 25.0-unit goal separation from ({agent.x:.1f},{agent.y:.1f}) "
+                             f"(best found: {dist:.1f}) — using the best candidate found.")
             else:
                 infos[agent_id]['task_complete'] = False
-                
+                goal_key = (agent.goal_x, agent.goal_y)
+                if getattr(agent, "_stagnation_goal", None) != goal_key:
+                    agent._stagnation_goal = goal_key
+                    agent._best_dist_to_goal = curr_dist
+                    agent._stagnant_steps = 0
+                elif curr_dist < agent._best_dist_to_goal - 0.5:
+                    agent._best_dist_to_goal = curr_dist
+                    agent._stagnant_steps = 0
+                else:
+                    agent._stagnant_steps += 1
+                    if agent._stagnant_steps >= self.STAGNATION_REPLAN_STEPS:
+                        # Force a fresh A* search next call instead of re-pursuing the
+                        # same stale path that produced zero progress (see
+                        # STAGNATION_REPLAN_STEPS comment). No-op for non-A* planners
+                        # (e.g. MPC), which never read agent.nav_path.
+                        agent.nav_path = []
+                        agent._stagnant_steps = 0
+                        agent._best_dist_to_goal = curr_dist
+
         return actions, rewards, infos
             
                 
             
+    def _advance_scripted(self, agent_id, rewards, infos):
+        """One step for a rover following a fixed route: move MAX_DIST_PER_STEP *
+        speed_scale along it (slope limits don't apply — it's on its own path), then
+        credit every goal the route has passed."""
+        agent, route = self.agent_map[agent_id], self.scripted_paths[agent_id]
+        infos[agent_id]['task_complete'] = False
+        if self.mission_done.get(agent_id, False):
+            return
+        step = self.MAX_DIST_PER_STEP * route.speed_scale
+        new_x, new_y = route.point_at(agent._script_s + step)
+        step_energy, _ = agent.compute_step_energy_joules(
+            curr_xy=(agent.x, agent.y), next_xy=(new_x, new_y), dt_s=0.1,
+            max_incline_per_step_m=np.inf)
+        agent.energy -= step_energy
+        self.total_energy_consumed_step += step_energy
+        agent._script_s += step
+        agent.x, agent.y = new_x, new_y
+        agent.total_distance += step
+
+        while agent._script_s >= agent._script_goal_s and not self.mission_done[agent_id]:
+            rewards[agent_id] += self.REWARD_GOAL_ARRIVAL
+            infos[agent_id]['task_complete'] = True
+            self.agent_goals_completed[agent_id] += 1
+            agent._script_goal_s += route.goal_spacing
+            if self.agent_goals_completed[agent_id] >= self.num_goals:
+                self.mission_done[agent_id] = True
+        agent.goal_x, agent.goal_y = route.point_at(agent._script_goal_s)
+
     def heuristic_move_action(self, agent_id):
         """
         picks movement action based on pure pursuit to follow the precomputed path
@@ -728,24 +1058,47 @@ class LunarRoverMeshEnv(ParallelEnv):
             return 0
         
         if not agent.nav_path:
-            return 0 
-        
-        # path is in pixel coords, but our actions are in directions
-        # so we need to find the next target node along the path
-        step_capacity = int(self.MAX_DIST_PER_STEP)
-        safe_lookahead = max(1, step_capacity - 2)
-        lookahead = min(len(agent.nav_path) - 1, safe_lookahead) 
-        
-        # Scan forward if needed (Pure Pursuit logic from previous step)
-        lookahead_radius = self.MAX_DIST_PER_STEP * 1.5
-        target_node = agent.nav_path[-1]
-        for node in agent.nav_path:
-            d_sq = (node[0] - agent.x)**2 + (node[1] - agent.y)**2
-            if d_sq > lookahead_radius**2:
-                target_node = node
-                break
+            return 0
 
-        if target_node == agent.nav_path[-1]:
+        # path is in pixel coords, but our actions are in directions
+        # so we need to find the next target node along the path.
+        #
+        # Monotonic lookahead cursor (hysteresis fix): advance an index into
+        # agent.nav_path that only ever moves forward, instead of re-scanning from
+        # node 0 and picking "first node past lookahead_radius" fresh every call.
+        # The old from-scratch scan could pick a node slightly behind the agent on
+        # one call and slightly ahead on the next whenever the agent's position
+        # oscillated near the radius boundary for the same pair of nodes — flipping
+        # the steering heading by ~180 degrees and producing a stable back-and-forth
+        # limit cycle (confirmed via direct trajectory replay; see
+        # PURSUIT_LOOKAHEAD_RADIUS and STAGNATION_REPLAN_STEPS comments). Re-targeting
+        # an already-passed node is impossible here since the cursor never regresses.
+        if getattr(agent, "_path_cursor_for", None) is not agent.nav_path:
+            agent._path_cursor_for = agent.nav_path
+            cursor = 0
+        else:
+            cursor = agent._path_cursor
+
+        lookahead_radius = self.PURSUIT_LOOKAHEAD_RADIUS
+        path = agent.nav_path
+        while cursor < len(path) - 1:
+            dx0 = path[cursor][0] - agent.x
+            dy0 = path[cursor][1] - agent.y
+            if dx0 * dx0 + dy0 * dy0 > lookahead_radius ** 2:
+                break
+            cursor += 1
+
+        # Drop the consumed prefix so nav_path keeps reflecting "what's left" (debug
+        # visualizer / episode recorder read it directly), cursor becomes 0 again
+        # relative to the shorter list.
+        if cursor > 0:
+            agent.nav_path = agent.nav_path[cursor:]
+            agent._path_cursor_for = agent.nav_path
+            cursor = 0
+        agent._path_cursor = cursor
+        target_node = agent.nav_path[cursor]
+
+        if cursor == len(agent.nav_path) - 1:
              tx, ty = agent.goal_x, agent.goal_y
         else:
              tx, ty = target_node
@@ -774,20 +1127,42 @@ class LunarRoverMeshEnv(ParallelEnv):
             7: 7  # SE
         }
 
-        check_order = [0, 1, -1, 2, -2] 
-        
+        check_order = [0, 1, -1, 2, -2]
+
+        # _is_move_valid checks incline over the full single-jump distance (coarser
+        # than A*'s per-pixel path validation), so the "ideal" sector and its nearest
+        # neighbors can all be blocked at a specific terrain spot while the EXACT
+        # OPPOSITE heading happens to be the one that's valid. Two adjacent positions
+        # can each independently resolve to "my only valid option is the heading
+        # opposite whatever I came from", producing a stable back-and-forth 2-cycle
+        # unrelated to path-node targeting (that failure mode is fixed separately —
+        # see PURSUIT_LOOKAHEAD_RADIUS comment). Fix: don't let the fallback search
+        # pick the exact reverse of the last real move unless nothing else is valid.
+        last_move = getattr(agent, "_last_move_cmd", None)
+        forbidden_reversal = self.OPPOSITE_MOVE.get(last_move)
+
+        candidates = []
         for offset in check_order:
-            if check_order == 1:
-                print('failed initial move')
             check_idx = (sector_idx + offset) % 8
-            proposed_action = map_sector_to_action[check_idx]
-            
+            candidates.append(map_sector_to_action[check_idx])
+
+        for proposed_action in candidates:
+            if proposed_action == forbidden_reversal:
+                continue
             if self._is_move_valid(agent, proposed_action):
+                agent._last_move_cmd = proposed_action
                 return proposed_action
-                
+
+        # Nothing valid besides reversing (or no history yet) — allow it rather than
+        # idling, but still only as an explicit last resort.
+        for proposed_action in candidates:
+            if self._is_move_valid(agent, proposed_action):
+                agent._last_move_cmd = proposed_action
+                return proposed_action
+
         # all moves are blocked
         return 0
-    
+
 
     def _is_move_valid(self, agent, move_cmd):
         """Helper to check if a move is valid (in bounds and valid slope)"""
@@ -1033,6 +1408,11 @@ class LunarRoverMeshEnv(ParallelEnv):
         if self.heightmap is not None:
             ax.imshow(self.heightmap, cmap='terrain', extent=[0, self.width, 0, self.height], origin='lower', zorder=0)
 
+        # fixed routes of scripted rovers (e.g. mushrs on asphalt)
+        for route in self.scripted_paths.values():
+            ax.plot(route.polyline[:, 0], route.polyline[:, 1], color='black', linewidth=1.5,
+                    linestyle=':', alpha=0.7, zorder=0.5)
+
         #draw bs
         ax.scatter(self.base_station.x, self.base_station.y, s=300, c='cyan', marker='^', edgecolors='black', zorder=3, label="Base Station")
         ax.annotate("BS", xy=(self.base_station.x, self.base_station.y), xytext=(0, 10), textcoords='offset points', ha='center', color='cyan', fontweight='bold')
@@ -1170,16 +1550,40 @@ class LunarRoverMeshEnv(ParallelEnv):
         pygame.event.pump()
 
         
-    def render_radio_map(self, ax, radio_map, title, agent_paths=None):
+    def render_radio_map(self, ax, radio_map, title, agent_paths=None, threshold=None):
+        """threshold=None (default): continuous dBm heatmap, as before. A float
+        (typically self.MIN_DBM_THRESHOLD) instead renders a 2-color mask of
+        radio_map >= threshold -- the exact comparison _update_connectivity_batch
+        uses to decide bs_connected/neighbor links -- so coverage footprint reads
+        at a glance instead of having to mentally threshold a continuous colormap."""
         ax.set_title(title)
+        # divider.append_axes() below creates a new sibling Axes on the figure each call
+        # (not a child of `ax`, so the caller's ax.clear() before this call doesn't touch
+        # it) — reused axes (as in debug_visualizer.py's EpisodeScrubber, which redraws the
+        # same ax every step) would otherwise accumulate one orphaned colorbar axes per
+        # call, making every later redraw progressively slower. Removing the previous one
+        # (stashed on `ax`, which survives ax.clear() since that's a plain attribute) keeps
+        # the figure's axes count constant across repeated calls on the same ax.
+        old_cax = getattr(ax, "_radio_cax", None)
+        if old_cax is not None:
+            old_cax.remove()
+            ax._radio_cax = None
         if radio_map is not None:
-            im = ax.imshow(radio_map, cmap='viridis', origin='lower', 
-                           extent=[0, self.width, 0, self.height], vmin=-130, vmax=0)
-            
             divider = make_axes_locatable(ax)
             cax = divider.append_axes("right", size="5%", pad=0.05)
-            ax.figure.colorbar(im, cax=cax, orientation="vertical", label="Signal (dBm)")
-        
+            if threshold is not None:
+                mask = (radio_map >= threshold).astype(float)
+                cmap = mcolors.ListedColormap(['#3a3a3a', '#2ca02c'])  # no comms / comms
+                im = ax.imshow(mask, cmap=cmap, origin='lower',
+                               extent=[0, self.width, 0, self.height], vmin=0, vmax=1)
+                cbar = ax.figure.colorbar(im, cax=cax, orientation="vertical", ticks=[0.25, 0.75])
+                cbar.ax.set_yticklabels([f"< {threshold:.0f} dBm", f">= {threshold:.0f} dBm"])
+            else:
+                im = ax.imshow(radio_map, cmap='viridis', origin='lower',
+                               extent=[0, self.width, 0, self.height], vmin=-130, vmax=0)
+                ax.figure.colorbar(im, cax=cax, orientation="vertical", label="Signal (dBm)")
+            ax._radio_cax = cax
+
         if agent_paths:
             for agent_id, path in agent_paths.items():
                 if path and len(path) > 1:

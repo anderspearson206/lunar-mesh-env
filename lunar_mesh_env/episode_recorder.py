@@ -6,6 +6,8 @@ agent._cached_radio_map instead of recomputing) so a full 250-step, 3-agent
 episode fits comfortably in memory.
 """
 
+import numpy as np
+
 
 def capture_snapshot(env) -> dict:
     """Lightweight per-step state, cheap to build (reuses agent._cached_radio_map)."""
@@ -72,7 +74,15 @@ def record_episode(env, action_fn, max_steps) -> list:
     obs, _ = env.reset()
     snapshots = [capture_snapshot(env)]  # initial state after reset
     for _ in range(max_steps):
-        actions = {aid: action_fn(env, aid) for aid in env.agents}
+        actions = {aid: np.zeros(len(env.action_space(aid).nvec), dtype=np.int64)
+                   if aid in getattr(env, "scripted_agents", ()) else action_fn(env, aid)
+                   for aid in env.agents}
+        # Optional: an action_fn exposing get_debug() (returning and clearing what
+        # it produced this iteration) has it attached to the snapshot of the state
+        # it planned FROM, i.e. the one just before env.step().
+        get_debug = getattr(action_fn, "get_debug", None)
+        if get_debug is not None:
+            snapshots[-1]["debug"] = get_debug()
         obs, rewards, terms, truncs, _ = env.step(actions)
         snapshots.append(capture_snapshot(env))
         if all(terms.values()) or all(truncs.values()):

@@ -1,0 +1,95 @@
+# MPPI planner (lunar_mesh_env/mpc_planner.py), used by examples/debug_visualizer.py's
+# --mpc / --compare-mpc, examples/benchmark.py's `mpc` algorithm, and tuned by
+# examples/tune_mppi.py (whose search space is the tuning: section below). Keys map 1:1
+# onto MPPIPlanner's constructor args, except use_agent_energy. Values below equal the
+# planner's own defaults. The env-derived args (max_dist_per_step, max_incline, min_dbm,
+# map size) are taken from the env, but can be overridden here if ever needed.
+#
+# To run the benchmark/visualizer with a tuned Optuna trial instead of these defaults,
+# use --mpc-params results/optuna/<study>/pareto/trial_N.yaml rather than editing this
+# file — that keeps this file as the readable, versioned baseline.
+horizon: 3 #5              # rollout length, in steps
+num_samples: 128          # sampled angle sequences per plan() call
+temperature: 1.75 #0.94          # MPPI softmin temperature; costs are in the 100s-1000s, so
+                          # small values make the weighting ~one-hot on the best sample
+noise_sigma: 0.5 #0.21          # std-dev (radians) of the angle perturbations
+w_comm: 1.48 #1.0         # weight on peer throughput (Mbps) along the rollout
+w_bs: 2.63 #3.17 #5.0           # weight on base-station throughput (Mbps) along the rollout
+w_goal: 2.0               # weight on per-step goal progress and terminal distance
+w_energy: 0.0 #0.1        # weight on drivetrain energy (needs use_agent_energy)
+bs_decay_rate: 0.3 #0.4        # w_bs is scaled by this ** (consecutive steps in BS coverage)
+radio_batch_size: 8       # max radio maps generated per model call (GPU memory bound)
+radio_eval_stride: 3      # evaluate radio terms every Nth horizon step
+radio_pos_quant: 4        # quantise rollout positions to this grid (px) to share maps
+use_agent_energy: true    # pass each rover in so its energy model is used
+
+# Learned comm-value signal from the trained Lozano GAT-DQN model (lunar_mesh_env/
+# marl_env_lozano.py, models/mlp_gat_lozano_model.py): at each rollout evaluation
+# position, "best reachable comm" = max over the model's peer/BS comm-logits
+# (excluding hold). Off by default — zero behaviour change, zero overhead (the
+# checkpoint below isn't even loaded unless w_comm_info != 0.0). Raw model-logit
+# scale, NOT Mbps like w_comm/w_bs — not directly comparable/tunable against those
+# without separately characterizing the logit range.
+w_comm_info: 0.03 #0.12
+comm_info_checkpoint: null   # "latest" resolves conf/latest_checkpoint_lozano_dqn.txt
+                            # (same convention benchmark.py's dqn:latest spec uses),
+                            # or an explicit checkpoint dir, or null to force off
+                            # regardless of w_comm_info / use_lozano_routing below.
+
+# Buffer-aware urgency: once a rover's own buffer fill crosses
+# buffer_urgency_threshold, the BS-seeking reward (w_bs, after bs_decay_rate) is
+# scaled up by (1 + w_buffer_urgency * ramp), ramping linearly from 1x at the
+# threshold to (1+w_buffer_urgency)x at a full buffer. Off by default (0.0 = zero
+# behavior change) — this is the live self_buffer_fill passed into plan() every
+# call, read directly, not a learned signal like w_comm_info above.
+w_buffer_urgency: 0.0
+buffer_urgency_threshold: 0.7
+
+# Actual Lozano-style single-edge transmission decision, independent of w_comm_info
+# above (that only biases which trajectory MPPI picks — it never changed what gets
+# transmitted, so duplicates stayed just as high as without it: MPC-driven rovers
+# still used epidemic auto-routing regardless). When true, MPC-driven rovers instead
+# pick one comm target per step (hold / a peer / the BS) using the same trained
+# model, and epidemic/spray_and_wait auto-routing is forced off for them (mirrors
+# LunarRoverMeshLozanoEnv's own routing_protocol="none" — the policy IS the routing
+# decision, so the two mechanisms can't run at once). Needs comm_info_checkpoint set
+# (a "latest"/explicit path above) even if w_comm_info stays 0.0 — the two features
+# share the same loaded model but are otherwise independent switches.
+use_lozano_routing: false
+
+# Optuna search over the MPPI planner above (examples/tune_mppi.py). Trials run the
+# planner on this fixed subset of the TRAIN split only, never the test maps or
+# seeds.eval. One episode is ~40 s of planner time, so a trial costs about
+# len(maps) * seeds_per_map * 40 s; use --workers to run trials in parallel.
+# load_config() lifts this out to config["mpc_tuning"]; it isn't a planner argument.
+tuning:
+  n_trials: 60
+  maps: [hm_0, hm_1, hm_2, hm_3, hm_4, hm_5, hm_6, hm_7, hm_8, hm_9, hm_10, hm_11, hm_12, hm_13, hm_14, hm_15, hm_16, hm_17, hm_18, hm_19, hm_20, hm_21, hm_22, hm_23, hm_24, hm_25]     # must be listed in benchmark.maps.train
+  seeds_per_map: 1                   # first N of seeds.train
+  steps: 250
+  # Only consulted when w_comm_info is in space: below. Loaded ONCE per worker process
+  # (examples/tune_mppi.py's _load_tuning_comm_model) and shared across every trial/
+  # episode — never reloaded per trial. "latest" resolves
+  # conf/latest_checkpoint_lozano_dqn.txt, same convention as benchmark.py's dqn:latest.
+  comm_info_checkpoint: latest
+  # Two objectives give a Pareto front (they conflict: comm-seeking costs goals).
+  # Use a single one, e.g. [goals_completed], to get one best.yaml.
+  objectives: [goals_completed, unique_packets]
+  results_dir: results/optuna
+  # Values not listed here keep their mpc: value above. w_goal is left fixed as the
+  # reference scale (the other weights and temperature are relative to it; the
+  # 1000-cost terrain penalty is not scaled, so it isn't fully redundant). num_samples
+  # and the radio_* knobs are fixed because they mainly trade compute for quality,
+  # not behaviour.
+  space:
+    temperature:   {type: float, low: 0.01,  high: 1000.0, log: true}
+    noise_sigma:   {type: float, low: 0.2,  high: 1.5}
+    horizon:       {type: int,   low: 3,    high: 25}
+    w_comm:        {type: float, low: 0.0,  high: 2.0}
+    w_bs:          {type: float, low: 0.0,  high: 5.0}
+    # w_energy:      {type: float, low: 0.0,  high: 0.5}
+    bs_decay_rate: {type: float, low: 0.2,  high: 0.99}
+    # Raw model-logit scale, not Mbps (unlike w_comm/w_bs) — observed logits around
+    # ~130 at one live position, so even a small weight can matter; linear (not log)
+    # so 0.0 (the current, off, baseline) stays a valid trial-0 value.
+    w_comm_info: {type: float, low: 0.0, high: 1.0}
