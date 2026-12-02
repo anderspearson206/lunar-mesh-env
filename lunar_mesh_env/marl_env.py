@@ -66,6 +66,10 @@ class LunarRoverMeshEnv(ParallelEnv):
 
     HISTORY_LEN = _config.get("history_len", 4)          # number of past movement actions kept in observation
     PACKET_TTL  = _dtn_cfg.get("packet_ttl", 50)          # steps before an undelivered packet expires
+    # Rate-limited epidemic/spray routing: False = each link gets its full datarate at once
+    # (one radio per link); True = a rover's links time-share one radio (see _apply_routing_protocol).
+    ROUTING_SHARED_AIRTIME = False
+    ROUTING_AIRTIME_BS_FIRST = False   # with shared airtime: a usable BS uplink takes all of it
 
     def __init__(self,
                  hm_path='../radio_data_2/radio_data_2/hm/hm_18.npy',
@@ -220,7 +224,7 @@ class LunarRoverMeshEnv(ParallelEnv):
         self.routing_protocol = routing_protocol  # 'none' | 'epidemic' | 'spray_and_wait'
         self.spray_copies = spray_copies
         self.routing_bw_limit = routing_bw_limit
-        
+
 
         self.base_station = BaseStation(x=0.0, y=0.0)
 
@@ -783,6 +787,31 @@ class LunarRoverMeshEnv(ParallelEnv):
         active = [self.agent_map[aid] for aid in self.agents
                   if self.agent_map[aid].energy > 0]
 
+        # Per-sender share of a step's airtime: 1 by default (every link at full rate
+        # at once, i.e. one radio per link); 1/links when ROUTING_SHARED_AIRTIME, so a
+        # rover's peer links and BS uplink time-share one radio. Work-conserving: only
+        # links that would carry something this step count -- a nonzero datarate (a radio
+        # doesn't schedule a 0 Mbps link, which a MIN_DBM_THRESHOLD under -82 dBm still
+        # calls "connected") and at least one packet the other end doesn't have yet.
+        # With ROUTING_AIRTIME_BS_FIRST, a rover with a usable BS uplink gives it all its
+        # airtime (no peer copies that step); otherwise its peer links split it.
+        airtime, airtime_bs = {}, {}
+        if self.ROUTING_SHARED_AIRTIME:
+            rate = self.radio_model.get_throughput_pos
+            bs = self.base_station
+            for agent in active:
+                held = [p.packet_id for p in agent.payload_manager.buffer]
+                peer_links = sum(rate(agent.x, agent.y, n.x, n.y) > 0
+                                 and any(pid not in n.payload_manager._ids for pid in held)
+                                 for n in agent.neighbors if hasattr(n, 'payload_manager'))
+                bs_link = int(agent.bs_connected and rate(agent.x, agent.y, bs.x, bs.y) > 0
+                              and any(pid not in bs.packets_received for pid in held))
+                if self.ROUTING_AIRTIME_BS_FIRST and bs_link:
+                    airtime[agent.id], airtime_bs[agent.id] = 0.0, 1.0
+                else:
+                    links = peer_links + bs_link
+                    airtime[agent.id] = airtime_bs[agent.id] = 1.0 / links if links else 1.0
+
         seen_pairs: set = set()
         for agent in active:
             for neighbor in list(agent.neighbors):
@@ -802,18 +831,20 @@ class LunarRoverMeshEnv(ParallelEnv):
                 if self.routing_protocol == 'epidemic':
                     if self.routing_bw_limit:
                         sent_a = agent.payload_manager.send_packets_rate_aware(
-                            neighbor, neighbor.payload_manager._ids, dr, self.STEP_LENGTH, self.sim_time)
+                            neighbor, neighbor.payload_manager._ids, dr * airtime.get(agent.id, 1.0),
+                            self.STEP_LENGTH, self.sim_time)
                         sent_b = neighbor.payload_manager.send_packets_rate_aware(
-                            agent, agent.payload_manager._ids, dr, self.STEP_LENGTH, self.sim_time)
+                            agent, agent.payload_manager._ids, dr * airtime.get(neighbor.id, 1.0),
+                            self.STEP_LENGTH, self.sim_time)
                     else:
                         sent_a = agent.payload_manager.epidemic_forward(neighbor.payload_manager)
                         sent_b = neighbor.payload_manager.epidemic_forward(agent.payload_manager)
                 elif self.routing_protocol == 'spray_and_wait':
                     if self.routing_bw_limit:
                         sent_a = agent.payload_manager.spray_forward_rate_aware(
-                            neighbor.payload_manager, dr, self.STEP_LENGTH)
+                            neighbor.payload_manager, dr * airtime.get(agent.id, 1.0), self.STEP_LENGTH)
                         sent_b = neighbor.payload_manager.spray_forward_rate_aware(
-                            agent.payload_manager, dr, self.STEP_LENGTH)
+                            agent.payload_manager, dr * airtime.get(neighbor.id, 1.0), self.STEP_LENGTH)
                     else:
                         sent_a = agent.payload_manager.spray_forward(neighbor.payload_manager)
                         sent_b = neighbor.payload_manager.spray_forward(agent.payload_manager)
@@ -854,7 +885,7 @@ class LunarRoverMeshEnv(ParallelEnv):
             dr = self.radio_model.get_throughput_pos(
                 agent.x, agent.y, self.base_station.x, self.base_station.y)
             if self.routing_bw_limit:
-                limit_bits = dr * 1e6 * self.STEP_LENGTH
+                limit_bits = dr * airtime_bs.get(agent.id, 1.0) * 1e6 * self.STEP_LENGTH
                 bits_sent = 0
                 buffer_snapshot = []
                 for packet in agent.payload_manager.buffer:

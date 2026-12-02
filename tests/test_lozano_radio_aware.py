@@ -315,6 +315,28 @@ def test_lookahead_shape_and_self_only_future(test_maps):
     assert 0.0 <= look_feats[0, 6] <= 1.0
 
 
+def test_peerlookahead_fills_every_rover_row(test_maps):
+    look_env = _make_obs_extra_env(test_maps[0], "lookahead")
+    look_env.reset(seed=ENV_SEED)
+    peer_env = _make_obs_extra_env(test_maps[0], "peerlookahead")
+    peer_env.reset(seed=ENV_SEED)
+
+    aid = peer_env.possible_agents[0]
+    look_feats = look_env._get_obs(aid)["graph_node_features"]
+    peer_feats = peer_env._get_obs(aid)["graph_node_features"]
+
+    assert peer_feats.shape == (NUM_AGENTS + 1, 7)
+    # Columns 0-5 and the self row's future value match "lookahead" exactly.
+    np.testing.assert_allclose(look_feats[:, :6], peer_feats[:, :6])
+    assert look_feats[0, 6] == peer_feats[0, 6]
+    # Every other rover row carries that rover's own future-best value; BS row stays 0.0.
+    others = sorted([peer_env.agent_map[a] for a in peer_env.possible_agents if a != aid],
+                    key=lambda a: a.ue_id)
+    for i, other in enumerate(others):
+        assert peer_feats[i + 1, 6] == pytest.approx(peer_env._future_bs_datarate_norm(other))
+    assert peer_feats[-1, 6] == 0.0
+
+
 def test_future_bs_datarate_norm_handles_mpc_stub_and_empty_path(test_maps):
     env = _make_obs_extra_env(test_maps[0], "lookahead")
     env.reset(seed=ENV_SEED)

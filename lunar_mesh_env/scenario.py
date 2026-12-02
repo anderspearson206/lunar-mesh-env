@@ -20,7 +20,7 @@ def _abs(p):
 
 def load_scenario(path):
     """Returns {"map", "num_agents", "bs_pos", "scripted_paths", "free_mask", "agent_sectors", "relay_agents",
-    "min_dbm_threshold", "low_rate_mbps"}; all but map/num_agents are env constructor kwargs (any may be None)."""
+    "min_dbm_threshold", "low_rate_mbps", "ttl"}; all but map/num_agents are env constructor kwargs (any may be None)."""
     with open(_abs(path)) as f:
         cfg = yaml.safe_load(f)
 
@@ -43,4 +43,5 @@ def load_scenario(path):
     return {"map": cfg.get("map"), "num_agents": cfg.get("num_agents"),
             "bs_pos": tuple(bs) if bs else None, "scripted_paths": scripted, "free_mask": free_mask,
             "agent_sectors": sectors, "relay_agents": list(cfg.get("relay_agents") or []) or None,
-            "min_dbm_threshold": cfg.get("min_dbm_threshold"), "low_rate_mbps": cfg.get("low_rate_mbps")}
+            "min_dbm_threshold": cfg.get("min_dbm_threshold"), "low_rate_mbps": cfg.get("low_rate_mbps"),
+            "ttl": cfg.get("ttl")}

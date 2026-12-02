@@ -893,6 +893,10 @@ def main():
     compare_mode.add_argument("--compare-astar-tuned", action="store_true",
                               help="Overlay A* radio-tuned pathing's trail for comparison "
                                    "(uses the same --astar-params as primary --astar-tuned)")
+    compare_mode.add_argument("--compare-relay", nargs="?", const="relay", default=None, metavar="SPEC",
+                              help="Record a second run with the goal-free relay planner (same SPEC "
+                                   "forms as --relay, e.g. relay:geo or relay:static) and show it side "
+                                   "by side with the primary run.")
     compare_mode.add_argument("--compare-mpc", action="store_true",
                               help="Overlay the MPPI planner's trail for comparison")
     parser.add_argument("--compare-checkpoint", type=str, default=None,
@@ -941,6 +945,8 @@ def main():
         args.scripted_paths, args.free_mask = scn["scripted_paths"], scn["free_mask"]
         args.relay_agents = scn["relay_agents"]
         args.min_dbm_threshold = scn["min_dbm_threshold"]
+        if args.ttl is None and scn["ttl"] is not None:
+            args.ttl = scn["ttl"]
         if args.num_agents is None:
             args.num_agents = scn["num_agents"]
         if not args.bs_pos:
@@ -1010,11 +1016,12 @@ def main():
 
     compare_env, compare_action_fn = None, None
     compare_snapshots, compare_label = None, None
-    if args.compare_astar or args.compare_astar_tuned or args.compare_mpc or args.compare_checkpoint:
+    if args.compare_astar or args.compare_astar_tuned or args.compare_mpc or args.compare_relay or args.compare_checkpoint:
         compare_args = copy.copy(args)
         compare_args.astar = args.compare_astar
         compare_args.astar_tuned = args.compare_astar_tuned
         compare_args.mpc = args.compare_mpc
+        compare_args.relay = args.compare_relay   # not the primary's --relay: the compare run picks its own
         compare_args.model = args.compare_model
         compare_args.checkpoint = args.compare_checkpoint
         compare_env, compare_action_fn, compare_label = build_run(

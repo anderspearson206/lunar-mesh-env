@@ -64,6 +64,7 @@ LATEST_LOZANO_DQN_NORADIO_CHECKPOINT_FILE = os.path.join(REPO_ROOT, "conf", "lat
 # same reasoning as every other pointer constant in this file.
 LATEST_LOZANO_DQN_LINKAWARE_CHECKPOINT_FILE = os.path.join(REPO_ROOT, "conf", "latest_checkpoint_lozano_dqn_linkaware.txt")
 LATEST_LOZANO_DQN_LOOKAHEAD_CHECKPOINT_FILE = os.path.join(REPO_ROOT, "conf", "latest_checkpoint_lozano_dqn_lookahead.txt")
+LATEST_LOZANO_DQN_PEERLOOKAHEAD_CHECKPOINT_FILE = os.path.join(REPO_ROOT, "conf", "latest_checkpoint_lozano_dqn_peerlookahead.txt")
 # The generic linkaware pointer above happens to hold the 5-agent checkpoint (written
 # for the "Navigation + comms" experiment's astar_tuned_dqn_linkaware/mpc_linkaware
 # specs). A checkpoint's input width is sized to num_agents (see train_dqn_lozano.py's
@@ -106,11 +107,12 @@ def _model_registry():
         # see obs_extra_for_model() and build_env()'s obs_extra param.
         "lozano_dqn_linkaware": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
         "lozano_dqn_lookahead": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
+        "lozano_dqn_peerlookahead": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
     }
 
 
 MODEL_CHOICES = ["mlp", "nav_only_epidemic", "lozano_rl_nav", "lozano_dqn", "lozano_dqn_noradio",
-                 "lozano_dqn_linkaware", "lozano_dqn_lookahead"]
+                 "lozano_dqn_linkaware", "lozano_dqn_lookahead", "lozano_dqn_peerlookahead"]
 
 
 def load_config(path=DEFAULT_CONFIG_PATH):
@@ -398,6 +400,112 @@ def make_random_action_fn():
     return action_fn
 
 
+LOZANO_SCRIPTED_MODES = ("direct", "relay_connected", "relay_better", "relay_future", "relay_rate")
+
+
+class LunarRoverMeshSharedAirtimeEnv(LunarRoverMeshEnv):
+    """LunarRoverMeshEnv whose epidemic/spray routing time-shares each rover's radio
+    across its live links (see LunarRoverMeshEnv._apply_routing_protocol)."""
+    ROUTING_SHARED_AIRTIME = True
+
+
+class LunarRoverMeshAirtimeBSFirstEnv(LunarRoverMeshSharedAirtimeEnv):
+    """Shared airtime, but a rover with a usable BS uplink spends all of it there and
+    only floods to peers on steps it can't reach the BS."""
+    ROUTING_AIRTIME_BS_FIRST = True
+
+
+def _steps_to_bs_coverage(env, agent, horizon):
+    """Steps until agent's own A* nav_path first reaches a BS-connected cell (RSSI to BS
+    above MIN_DBM_THRESHOLD, the same lookup _update_connectivity uses), assuming it
+    moves MAX_DIST_PER_STEP per step. 0 if connected now; inf if not within horizon
+    steps or the path holds no (x,y) waypoints."""
+    if agent.bs_connected:
+        return 0
+    rm, w, h = env.radio_model, env.width, env.height
+    bx = int(round(float(np.clip(env.base_station.x, 0, w - 1))))
+    by = int(round(float(np.clip(env.base_station.y, 0, h - 1))))
+    px, py, dist = agent.x, agent.y, 0.0
+    for wp in agent.nav_path:
+        if not (isinstance(wp, (tuple, list)) and len(wp) == 2):
+            return float("inf")
+        wx, wy = wp
+        dist += float(np.hypot(wx - px, wy - py))
+        px, py = wx, wy
+        steps = int(np.ceil(dist / env.MAX_DIST_PER_STEP))
+        if steps > horizon:
+            break
+        ix = int(np.clip(round(wx), 0, w - 1))
+        iy = int(np.clip(round(wy), 0, h - 1))
+        if rm.maps[iy, ix, by, bx] + rm.calibration_offset_db > env.MIN_DBM_THRESHOLD:
+            return max(steps, 1)
+    return float("inf")
+
+
+def make_lozano_scripted_action_fn(mode):
+    """Hand-written single-edge comm rules for LunarRoverMeshLozanoEnv (discrete
+    edge index: 0 = hold, k = non_self[k-1], last = BS), used to locate the ceiling
+    the Lozano DQN converges to. Every mode sends to the BS whenever connected;
+    they differ only in what to do otherwise:
+      direct          -- hold (direct delivery, no relaying)
+      relay_connected -- send to the BS-connected neighbor with the best BS datarate
+      relay_better    -- send to the neighbor with the best BS datarate, if it beats
+                         the agent's own (even when that neighbor is not yet connected)
+      relay_future    -- path lookahead: send to the neighbor whose own A* path reaches BS
+                         coverage soonest (0 if connected now), if sooner than the agent's
+                         own path does, within PACKET_TTL steps; ties -> best BS datarate
+      relay_rate      -- ignores the connected flag's priority: picks whichever reachable
+                         target moves the most data toward the BS this step -- the BS at
+                         its own datarate, or a neighbor at min(link datarate, that
+                         neighbor's BS datarate); holds if every option is 0 Mbps"""
+    if mode not in LOZANO_SCRIPTED_MODES:
+        raise ValueError(f"lozano_scripted mode must be one of {LOZANO_SCRIPTED_MODES}, got {mode!r}")
+
+    def action_fn(env, aid):
+        agent = env.agent_map[aid]
+        non_self = env._get_non_self_nodes(aid)
+        if mode == "relay_rate":
+            bs, rate = env.base_station, env.radio_model.get_throughput_pos
+            best_idx, best_dr = 0, 0.0
+            if agent.bs_connected:
+                best_idx, best_dr = len(non_self), rate(agent.x, agent.y, bs.x, bs.y)
+            for i, target in enumerate(non_self[:-1]):
+                if target not in agent.neighbors or not target.bs_connected:
+                    continue
+                dr = min(rate(agent.x, agent.y, target.x, target.y), rate(target.x, target.y, bs.x, bs.y))
+                if dr > best_dr:
+                    best_idx, best_dr = i + 1, dr
+            return best_idx
+        if agent.bs_connected:
+            return len(non_self)
+        if mode == "direct":
+            return 0
+        bs = env.base_station
+        if mode == "relay_future":
+            horizon = env.PACKET_TTL
+            best_idx, best_key = 0, (_steps_to_bs_coverage(env, agent, horizon), 0.0)
+            for i, target in enumerate(non_self[:-1]):
+                if target not in agent.neighbors:
+                    continue
+                eta = _steps_to_bs_coverage(env, target, horizon)
+                dr = env.radio_model.get_throughput_pos(target.x, target.y, bs.x, bs.y)
+                if eta < best_key[0] or (eta == best_key[0] and best_idx and dr > best_key[1]):
+                    best_idx, best_key = i + 1, (eta, dr)
+            return best_idx
+        own = env.radio_model.get_throughput_pos(agent.x, agent.y, bs.x, bs.y)
+        best_idx, best_dr = 0, own if mode == "relay_better" else -1.0
+        for i, target in enumerate(non_self[:-1]):
+            if target not in agent.neighbors:
+                continue
+            if mode == "relay_connected" and not target.bs_connected:
+                continue
+            dr = env.radio_model.get_throughput_pos(target.x, target.y, bs.x, bs.y)
+            if dr > best_dr:
+                best_idx, best_dr = i + 1, dr
+        return best_idx
+    return action_fn
+
+
 def make_policy_action_fn(policy):
     def action_fn(env, aid):
         obs = env._get_obs(aid)
@@ -623,6 +731,8 @@ def obs_extra_for_model(model):
         return "linkaware"
     if model.endswith("_lookahead"):
         return "lookahead"
+    if model.endswith("_peerlookahead"):
+        return "peerlookahead"
     return None
 
 
@@ -636,6 +746,42 @@ def _load_mpc_trial_params(trial_num):
         return yaml.safe_load(f)["mpc"]
 
 
+
+_RELAY_KEYS = {"h": ("horizon_steps", int), "m": ("margin_db", float), "noise": ("loc_noise_std", float),
+               "robust": ("robust_radius", float), "corr": ("loc_corr", float)}
+
+
+def _relay_algorithm(spec, mpc_cfg):
+    """Goal-free relay for env.relay_agents (lunar_mesh_env/relay_planner.py). "relay" is the
+    predictive-coverage planner; options are ":"-separated and combinable, e.g.
+    relay:geo:noise=5:robust=5. Keys (key=value): h horizon steps, m margin dB, noise localization
+    error std (px), robust robustness radius (px), corr error correlation. Flags: geo = map-free
+    disc link model (no radio map), static = best static position over a full lap, computed once
+    at t=0 then parked (offline oracle), mobile = replan every 2 steps, no target stickiness.
+    A bare "relay:<h>:<m>" is shorthand for h=, m=."""
+    from lunar_mesh_env.relay_planner import make_relay_action_fn
+    toks = spec.split(":")[1:]
+    rc, nums = {}, []
+    for t in toks:
+        if "=" in t:
+            k, v = t.split("=")
+            key, cast = _RELAY_KEYS[k]
+            rc[key] = cast(v)
+        elif t == "geo":
+            rc["link_model"] = "disc"
+        elif t == "static":
+            rc.update(lap=True, replan_every=10 ** 9)
+        elif t == "mobile":
+            rc.update(replan_every=2, margin=0.0, plateau=0.0)
+        else:
+            nums.append(t)
+    for t, key in zip(nums, ("horizon_steps", "margin_db")):
+        rc[key] = int(t) if key == "horizon_steps" else float(t)
+    name = "relay" + "".join("_" + t.replace("=", "") for t in toks)
+    label = "Relay (predictive coverage)" + (f" [{', '.join(toks)}]" if toks else "")
+    return Algorithm(name, label, LunarRoverMeshEnv, lambda: make_relay_action_fn(mpc_cfg, rc))
+
+
 def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, probe_env_fn=None):
     """Resolve a spec into an Algorithm. spec is 'astar', 'astar_spray', 'astar_tuned',
     'astar_tuned_spray', 'mpc', 'mpc_spray', 'mpc_lozano', 'random', or a dict
@@ -646,6 +792,15 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
         label = "A* (8dir)" if astar_cfg.get("algorithm") == "8dir" else "A* (4dir)"
         return Algorithm("astar", label, LunarRoverMeshEnv,
                          lambda: make_astar_action_fn(astar_cfg))
+    if spec == "astar_airtime":
+        # Same as "astar" (epidemic), but each rover's links time-share one radio instead
+        # of every link running at its full datarate at once.
+        label = "A* + epidemic, shared airtime"
+        return Algorithm("astar_airtime", label, LunarRoverMeshSharedAirtimeEnv,
+                         lambda: make_astar_action_fn(astar_cfg))
+    if spec == "astar_airtime_bsfirst":
+        return Algorithm("astar_airtime_bsfirst", "A* + epidemic, shared airtime, BS first",
+                         LunarRoverMeshAirtimeBSFirstEnv, lambda: make_astar_action_fn(astar_cfg))
     if spec == "astar_spray":
         return Algorithm("astar_spray", "A* + Spray-and-Wait", LunarRoverMeshEnv,
                          lambda: make_astar_action_fn(astar_cfg),
@@ -671,21 +826,8 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
     if spec == "mpc":
         return Algorithm("mpc", "MPC (MPPI)", LunarRoverMeshEnv,
                          lambda: make_mpc_action_fn(mpc_cfg, probe_env_fn=probe_env_fn))
-    if spec == "relay":
-        # Goal-free relay for env.relay_agents: drives to the pixel that keeps the scripted
-        # rovers best connected (lunar_mesh_env/relay_planner.py); MPPI only navigates.
-        from lunar_mesh_env.relay_planner import make_relay_action_fn
-        return Algorithm("relay", "Relay (predictive coverage)", LunarRoverMeshEnv,
-                         lambda: make_relay_action_fn(mpc_cfg))
-    if isinstance(spec, str) and spec.startswith("relay:"):
-        # "relay:<horizon_steps>:<margin_db>" — a more mobile relay: shorter lookahead window,
-        # replanning every 2 steps and no target hysteresis, so it follows the mushrs instead of
-        # settling on one spot (plain "relay" = 48 steps / 4 dB / sticky target).
-        from lunar_mesh_env.relay_planner import make_relay_action_fn
-        _, h, m = spec.split(":")
-        rc = {"horizon_steps": int(h), "margin_db": float(m), "replan_every": 2, "margin": 0.0, "plateau": 0.0}
-        return Algorithm(f"relay_h{h}_m{m}", f"Relay, mobile (horizon {h}, margin {m} dB)", LunarRoverMeshEnv,
-                         lambda: make_relay_action_fn(mpc_cfg, rc))
+    if spec == "relay" or (isinstance(spec, str) and spec.startswith("relay:")):
+        return _relay_algorithm(spec, mpc_cfg)
     if isinstance(spec, str) and spec.startswith("relay_fixed:"):
         # "relay_fixed:<x>:<y>" — the relay drives to that pixel and parks there (baseline).
         # Colon-separated because the benchmark's --suite list is comma-separated.
@@ -868,6 +1010,12 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
                          radio_aware=True, obs_extra="linkaware")
     if spec == "random":
         return Algorithm("random", "Random", LunarRoverMeshEnv, make_random_action_fn)
+    if isinstance(spec, str) and spec.startswith("lozano_scripted:"):
+        # Same env, plain A* nav and single-edge comm semantics as the Lozano DQN rows;
+        # only the edge choice is scripted. See make_lozano_scripted_action_fn.
+        mode = spec.split(":", 1)[1]
+        return Algorithm(f"lozano_scripted_{mode}", f"Lozano single-edge, scripted ({mode})",
+                         LunarRoverMeshLozanoEnv, lambda: make_lozano_scripted_action_fn(mode))
     if isinstance(spec, dict) and spec.get("type") in ("ppo", "dqn"):
         model = spec.get("model", "nav_only_epidemic")
         checkpoint = spec["checkpoint"]
@@ -877,9 +1025,13 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
         # RLlib names every checkpoint's leaf dir "checkpoint_00000N" regardless of
         # experiment, so two different runs' Nth checkpoint collide on ckpt_name alone
         # (e.g. comparing a radio-aware vs. no-radio Lozano DQN, both saved as
-        # checkpoint_000005) — include model + the trial dir (unique per run) too.
-        trial_dir = os.path.basename(os.path.dirname(os.path.normpath(checkpoint)))
-        name = spec.get("name") or f"{spec['type']}_{model}_{trial_dir}_{ckpt_name}"
+        # checkpoint_000005) — include model + the trial dir too. The trial dir alone
+        # is not unique either: runs launched in the same second can draw the same
+        # trial id, so prefix the experiment dir (the --name passed to training).
+        trial_path = os.path.dirname(os.path.normpath(checkpoint))
+        trial_dir = os.path.basename(trial_path)
+        exp_dir = os.path.basename(os.path.dirname(trial_path))
+        name = spec.get("name") or f"{spec['type']}_{model}_{exp_dir}_{trial_dir}_{ckpt_name}"
         return Algorithm(name, f"{model} [{ckpt_name}]",
                          env_cls, lambda: make_policy_action_fn(policy), checkpoint, model,
                          radio_aware=model_is_radio_aware(model),

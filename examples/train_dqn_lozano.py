@@ -59,7 +59,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from lunar_mesh_env.algorithms import (
     LATEST_LOZANO_DQN_CHECKPOINT_FILE, LATEST_LOZANO_DQN_MPC_CHECKPOINT_FILE,
     LATEST_LOZANO_DQN_NORADIO_CHECKPOINT_FILE, LATEST_LOZANO_DQN_LINKAWARE_CHECKPOINT_FILE,
-    LATEST_LOZANO_DQN_LOOKAHEAD_CHECKPOINT_FILE, hm_path,
+    LATEST_LOZANO_DQN_LOOKAHEAD_CHECKPOINT_FILE, LATEST_LOZANO_DQN_PEERLOOKAHEAD_CHECKPOINT_FILE, hm_path,
     load_config, lookup_maps_path,
 )
 from lunar_mesh_env.marl_env_lozano import LunarRoverMeshLozanoEnv
@@ -291,11 +291,13 @@ if __name__ == "__main__":
                              "it). Mirrors examples/benchmark.py's identical flag. A checkpoint trained "
                              "at one threshold is not guaranteed to behave sensibly evaluated at "
                              "another — pass a distinct --checkpoint-out when overriding this.")
-    parser.add_argument("--obs-extra", choices=["linkaware", "lookahead"], default=None,
+    parser.add_argument("--obs-extra", choices=["linkaware", "lookahead", "peerlookahead"], default=None,
                         help="Replace the radio-aware observation's x_norm/y_norm with live radio-"
                              "feature data instead: 'linkaware' adds datarate to BS and to the best "
                              "visible peer; 'lookahead' adds datarate to BS sampled along the agent's "
-                             "own A*-planned nav_path (only its own, not other agents'). Only "
+                             "own A*-planned nav_path (only its own, not other agents'); "
+                             "'peerlookahead' does the same for every rover row, each along its own "
+                             "nav_path. Only "
                              "meaningful with the default radio-aware observation — mutually exclusive "
                              "with --no-radio. See marl_env_lozano_common.py's obs_extra dispatch.")
     parser.add_argument("--train-batch-size", type=int, default=None,
@@ -329,6 +331,8 @@ if __name__ == "__main__":
             args.checkpoint_out = LATEST_LOZANO_DQN_LINKAWARE_CHECKPOINT_FILE
         elif args.obs_extra == "lookahead":
             args.checkpoint_out = LATEST_LOZANO_DQN_LOOKAHEAD_CHECKPOINT_FILE
+        elif args.obs_extra == "peerlookahead":
+            args.checkpoint_out = LATEST_LOZANO_DQN_PEERLOOKAHEAD_CHECKPOINT_FILE
         else:
             args.checkpoint_out = (LATEST_LOZANO_DQN_MPC_CHECKPOINT_FILE if args.movement == "mpc"
                                    else LATEST_LOZANO_DQN_CHECKPOINT_FILE)

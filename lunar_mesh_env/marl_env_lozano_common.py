@@ -77,6 +77,8 @@ class _LozanoSingleEdgeCommMixin:
             return self._build_graph_obs_linkaware(agent_id)
         if obs_extra == "lookahead":
             return self._build_graph_obs_lookahead(agent_id)
+        if obs_extra == "peerlookahead":
+            return self._build_graph_obs_lookahead(agent_id, peers_future=True)
         return super()._build_graph_obs(agent_id)
 
     # ------------------------------------------------------------------
@@ -304,13 +306,19 @@ class _LozanoSingleEdgeCommMixin:
             return self._datarate_norm(agent.x, agent.y, bs_x, bs_y)
         return best
 
-    def _build_graph_obs_lookahead(self, agent_id):
+    def _build_graph_obs_lookahead(self, agent_id, peers_future=False):
         """obs_extra="lookahead": first new slot is the same current
         datarate-to-BS as "linkaware" (current state, fine to share across
         every node). Second slot, the best datarate to BS over the agent's
         own next few A* waypoints, is populated ONLY for the self node
         (node 0) -- every other node's row gets 0.0 there. Explicit scope:
-        the observing agent sees its own future path, never a peer's."""
+        the observing agent sees its own future path, never a peer's.
+
+        obs_extra="peerlookahead" (peers_future=True): same two slots, but
+        every rover row gets its own connectivity potential -- the best
+        datarate to BS over THAT rover's next few A* waypoints -- so the
+        policy can tell a peer that is about to reach coverage (a good relay
+        even if not connected yet) from one that is not."""
         agent  = self.agent_map[agent_id]
         others = sorted(
             [self.agent_map[a] for a in self.possible_agents if a != agent_id],
@@ -335,7 +343,7 @@ class _LozanoSingleEdgeCommMixin:
                 dr_future,
             ]
 
-        # Node 0: self -- the only row with a real future-lookahead value
+        # Node 0: self -- the only row with a real future-lookahead value (unless peers_future)
         dtn = agent.payload_manager.get_state()
         buf = float(dtn["payload_size"]) / max(float(dtn["buffer_size"]), 1.0)
         dr_bs = self._datarate_norm(agent.x, agent.y, bs_x, bs_y)
@@ -344,13 +352,14 @@ class _LozanoSingleEdgeCommMixin:
                                    buf, dr_bs, dr_future)
         adj[0] = 1.0  # self-loop
 
-        # Nodes 1..N-2: other rovers -- current datarate only, future slot stays 0.0
+        # Nodes 1..N-2: other rovers -- future slot stays 0.0 unless peers_future
         for i, other in enumerate(others):
             dtn = other.payload_manager.get_state()
             buf = float(dtn["payload_size"]) / max(float(dtn["buffer_size"]), 1.0)
             dr_bs = self._datarate_norm(other.x, other.y, bs_x, bs_y)
+            dr_future = self._future_bs_datarate_norm(other) if peers_future else 0.0
             node_feats[i + 1] = _make_feat(False, False, other.x, other.y, other.bs_connected,
-                                           buf, dr_bs, 0.0)
+                                           buf, dr_bs, dr_future)
             adj[i + 1] = 1.0 if other in agent.neighbors else 0.0
 
         # Node N-1: base station -- trivial 0.0 for both new slots

@@ -42,6 +42,9 @@ METRICS = {
     "delivery_ratio":             (True,  "unique packets / generated"),
     "duplicates":                 (False, "duplicate packets at the base station"),
     "packets_evicted_overflow":   (False, "packets evicted (buffer full) before delivery or expiry, all rovers"),
+    "packets_dropped":            (False, "unique packets lost: never delivered and held by no rover at episode end (expired or evicted)"),
+    "packets_in_flight_end":      (None,  "unique packets undelivered but still buffered at episode end"),
+    "packets_expired":            (False, "packet copies dropped on TTL expiry, all rovers (counts copies, like evictions)"),
     "mean_delay_steps":           (False, "mean generation-to-delivery delay (steps)"),
     "bs_connected_frac":          (True,  "fraction of rover-steps connected to the BS"),
     "network_connected_frac":     (True,  "fraction of rover-steps connected to the mesh network (BS direct link OR at least one live peer link)"),
@@ -83,7 +86,7 @@ def resolve_scenario(config, split="test", smoke=False, steps=None, seeds_per_ma
     assert len(seed_pool) >= n_seeds, f"need {n_seeds} seeds, config has {len(seed_pool)}"
     seeds = seed_pool[:n_seeds]
     steps = steps or bench.get("steps", 250)
-    scn = {}
+    scn, ttl = {}, None
     if scenario_file:
         # A scenario YAML (conf/scenarios/*.yaml) fixes the map, rover count and BS position
         # and supplies scripted routes; explicit num_agents / bs_pos arguments still win.
@@ -92,12 +95,14 @@ def resolve_scenario(config, split="test", smoke=False, steps=None, seeds_per_ma
         num_agents = num_agents if num_agents is not None else scn["num_agents"]
         bs_pos = bs_pos if bs_pos is not None else scn["bs_pos"]
         min_dbm_threshold = min_dbm_threshold if min_dbm_threshold is not None else scn["min_dbm_threshold"]
+        ttl = scn["ttl"]
     if smoke:
         maps, seeds, steps = maps[:2], seeds[:1], 30
     return {
         "split": split, "maps": maps, "seeds": seeds, "steps": steps,
         "seed_rule": f"episode seed = base seed + {MAP_SEED_STRIDE} * map index",
-        "routing": bench.get("routing", "epidemic"), "ttl": bench.get("ttl", 100),
+        "routing": bench.get("routing", "epidemic"),
+        "ttl": ttl if ttl is not None else bench.get("ttl", 100),
         "num_agents": num_agents if num_agents is not None else config.get("num_agents", 3),
         "sector_restricted": sector_restricted,
         "min_dbm_threshold": min_dbm_threshold,
@@ -243,6 +248,9 @@ def run_episode(env, action_fn, steps, seed):
     delays = [m["delay_steps"] for m in bs.delivered_metrics]
     generated = env.packets_generated
     unique = env.unique_packets_rcvd
+    # Read buffers, not PayloadManager._ids: send_packet drops a packet's id while keeping it buffered.
+    held = {p.packet_id for a in env.agent_map.values() for p in a.payload_manager.buffer}
+    in_flight = len(held - bs.packets_received)
     return {
         "steps_run": steps_run,
         "goals_completed": int(sum(n for aid, n in env.agent_goals_completed.items()
@@ -257,6 +265,9 @@ def run_episode(env, action_fn, steps, seed):
         "delivery_ratio": unique / generated if generated else float("nan"),
         "duplicates": bs.num_duplicates_received,
         "packets_evicted_overflow": env.packets_evicted_overflow,
+        "packets_dropped": generated - unique - in_flight,
+        "packets_in_flight_end": in_flight,
+        "packets_expired": int(sum(a.payload_manager.num_expired for a in env.agent_map.values())),
         "mean_delay_steps": float(np.mean(delays)) if delays else float("nan"),
         "bs_connected_frac": conn_sum / rover_steps if rover_steps else float("nan"),
         "network_connected_frac": net_conn_sum / rover_steps if rover_steps else float("nan"),

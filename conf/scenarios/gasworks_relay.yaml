@@ -5,11 +5,11 @@ map: gasworks_terrain
 hm: DATA/radio_data_2/radio_data_2/hm/gasworks_terrain.npy
 num_agents: 3
 bs_pos: [130, 100]
+ttl: 100                            # packet lifetime in steps, about one lap of the hill loop (~98 steps)
 min_dbm_threshold: -100.0           # RSSI floor for a link to count as connected (default -82)
-# Data rate for links between min_dbm_threshold and -82 dBm (the 5.8 GHz table is 0 below -82, so
-# without this a -100 dBm "connection" carries no packets). PLACEHOLDER: replace with the rate
-# measured on the real radios at about -100 dBm.
-low_rate_mbps: 1.0
+# (Optional) low_rate_mbps: data rate for links between min_dbm_threshold and -82 dBm; the 5.8 GHz
+# table is 0 below -82, so by default a -100 dBm "connection" flags connected but carries no packets.
+# Off here: no measured rate to base it on.
 path_mask: DATA/gasworks/asphalt_mask.npy
 free_min_height: 0.05               # relay targets/start stay out of the water
 relay_agents: [rover_2]
