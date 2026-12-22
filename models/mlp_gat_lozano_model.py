@@ -94,8 +94,19 @@ class TorchMLPGATLozanoModel(TorchModelV2, nn.Module):
         # ── Lozano comm head ──────────────────────────────────────────────
         # Scores the attractiveness of forwarding to each non-self node.
         self.comm_score = nn.Linear(64, 1)
-        # Learnable logit for the "hold" action (index 0 in edge selection).
-        self.hold_logit = nn.Parameter(torch.zeros(1))
+        # "hold" (index 0 in edge selection). Default: one learnable logit, the same in
+        # every state -- under DQN (hiddens=[]) that makes Q(s, hold) state-independent.
+        # hold_head=True scores hold from the agent's own focal GAT embedding instead
+        # (GAT-only, like the send scores -- the MLP branch still never reaches DQN's
+        # Q-values), zero-initialized so training starts where the constant logit did.
+        # Separate flag so existing checkpoints keep their parameter shapes.
+        self.use_hold_head = model_config.get("custom_model_config", {}).get("hold_head", False)
+        if self.use_hold_head:
+            self.hold_head = nn.Linear(64, 1)
+            nn.init.zeros_(self.hold_head.weight)
+            nn.init.zeros_(self.hold_head.bias)
+        else:
+            self.hold_logit = nn.Parameter(torch.zeros(1))
 
         # ── Value head (unchanged) ────────────────────────────────────────
         self.value_head = nn.Linear(256 + 64, 1)
@@ -173,7 +184,10 @@ class TorchMLPGATLozanoModel(TorchModelV2, nn.Module):
         # ── Lozano comm logits ───────────────────────────────────────────
         non_self_embeds = h[:, 1:, :]                # (B, N-1, 64)
         node_scores = self.comm_score(non_self_embeds).squeeze(-1)  # (B, N-1)
-        hold_scores = self.hold_logit.expand(B, 1)   # (B, 1)
+        if self.use_hold_head:
+            hold_scores = self.hold_head(focal_embed)    # (B, 1)
+        else:
+            hold_scores = self.hold_logit.expand(B, 1)   # (B, 1)
         comm_logits = torch.cat([hold_scores, node_scores], dim=1)  # (B, N)
 
         # Mask unavailable targets: adj_1d[:,1:] = 0 if unreachable, hold always reachable
@@ -191,9 +205,16 @@ class TorchMLPGATLozanoModel(TorchModelV2, nn.Module):
         # num_outputs == max_nodes → Discrete mode (DQN): comm logits only
         # num_outputs == 1+max_nodes → MultiDiscrete mode (PPO): prepend move logit
         if self.num_outputs == self.max_nodes:
-            logits = comm_logits                                   # (B, 4)
-        else:
-            logits = torch.cat([move_logits, comm_logits], dim=1)  # (B, 5)
+            # DQN: masked actions must be -inf, not -1e9. RLlib's dueling combine
+            # (DQN's default, dueling=True) centres Q by a mean that skips only -inf;
+            # a -1e9 entry (action_mask 0 where graph_adj is 1, i.e. a one-way link)
+            # shifted every valid Q by ~1e8, below float32 resolution of their gaps.
+            # Hold (index 0) is always valid in the env; exempting it keeps RLlib's
+            # all-zero dummy batch (every action masked) from turning into NaN.
+            invalid = msk == 0
+            invalid[:, 0] = False
+            return comm_logits.masked_fill(invalid, float("-inf")), state
+        logits = torch.cat([move_logits, comm_logits], dim=1)      # (B, 5)
         inf_mask = torch.clamp(torch.log(msk), min=-1e9)
         return logits + inf_mask, state
 

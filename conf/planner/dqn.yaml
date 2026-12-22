@@ -28,3 +28,25 @@ grad_clip: 1.0
 total_iterations: 200
 checkpoint_freq: 50
 wandb_project: lunar-mesh-rl
+
+# Lozano Eq. 3-5 reward (train_dqn_lozano.py --reward lozano). Replaces every other
+# reward term (goal, movement, link, relay credit) with one per-step reward for the
+# chosen next hop n_j:
+#   r = r_B(n_j) + r_TTL(n_j) + 1{hold} r_hold + 1{rover} r_fwd + 1{lander} r_deliver
+#       + 1{n_j a rover connected to the lander} r_conn
+#   r_B   = r_usage * (10^(alpha_B * u) - 1) / (10^alpha_B - 1),   u = buffer fill of n_j
+#   r_TTL = r_noTTL if n_j can't reach the lander within the packet TTL, else
+#           r_ttl * (10^(alpha_TTL * c) - 1) / (10^alpha_TTL - 1),
+#           c = 1 - steps_to_lander / packet_ttl  (1 = connected now)
+# The paper gives only signs (r_noTTL, r_usage, r_hold, r_fwd <= 0 <= r_ttl, r_deliver,
+# r_conn), no values; these are ours, ordered so lander > connected rover > hold.
+lozano_reward:
+  r_deliver: 1.0
+  r_conn: 0.5
+  r_ttl: 0.5
+  r_no_ttl: -0.5
+  r_usage: -1.0
+  r_hold: -0.2
+  r_fwd: -0.1
+  alpha_b: 2.0
+  alpha_ttl: 1.0

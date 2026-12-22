@@ -113,3 +113,15 @@ benchmark:
   # of those by explicit checkpoint path with `ppo:<model>:<path>`.
   ppo_trained_on: []
   results_dir: results/benchmark
+  # Routing oracle (lunar_mesh_env/flow_oracle.py, docs/flow_oracle.md): per-episode
+  # max-flow over the time-expanded contact graph of the episode's own trajectories =
+  # the most unique packets any router could deliver from those positions. Bounds the
+  # routing side only (joint trajectory+routing optimum is intractable). Modes:
+  # nottl (exact max-flow, TTL ignored, min-cut breakdown), fd (TTL-enforced LP, full
+  # duplex: bounds every method), airtime (one radio per rover: bounds single-edge
+  # methods only), delay (min mean delay among max flows; extra LP solve).
+  # Traces go to <run_dir>/traces/*.npz; examples/flow_oracle.py re-solves them offline.
+  oracle:
+    enabled: false        # --oracle turns it on
+    modes: [nottl, fd, airtime]
+    save_traces: true

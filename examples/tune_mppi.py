@@ -42,7 +42,7 @@ from lunar_mesh_env.tuning import (
 )
 
 
-def _load_tuning_comm_model(config, tcfg, episodes, settings):
+def _load_tuning_comm_model(config, tcfg, episodes, settings, ov=None):
     """Loads the Lozano comm-info model once (per worker process), for reuse across
     every trial/episode's evaluate_params call — never reload the full RLlib DQN
     algorithm per trial or per episode. Only loaded when w_comm_info is actually in
@@ -50,7 +50,8 @@ def _load_tuning_comm_model(config, tcfg, episodes, settings):
     exists."""
     if "w_comm_info" not in tcfg["space"]:
         return None
-    ckpt_setting = tcfg.get("comm_info_checkpoint", "latest")
+    ov = ov or {}
+    ckpt_setting = ov.get("comm_checkpoint") or tcfg.get("comm_info_checkpoint", "latest")
     ckpt = (read_latest_checkpoint(LATEST_LOZANO_DQN_CHECKPOINT_FILE)
            if ckpt_setting == "latest" else ckpt_setting)
     if ckpt is None:
@@ -61,9 +62,20 @@ def _load_tuning_comm_model(config, tcfg, episodes, settings):
     map_name, seed = episodes[0]
     probe_env_fn = make_probe_env_fn(map_name, lookup_maps_path(map_name), settings["num_agents"],
                                      seed=seed, routing=settings["routing"], ttl=settings["ttl"],
-                                     steps=settings["steps"])
+                                     steps=settings["steps"], obs_extra=ov.get("comm_obs_extra"))
     print(f"Loading comm-info model from {ckpt} (once for this worker process)")
-    return load_comm_info_model(ckpt, probe_env_fn)
+    return load_comm_info_model(ckpt, probe_env_fn, ov.get("comm_model_name") or "lozano_dqn")
+
+
+def _apply_overrides(config, ov):
+    """CLI overrides (see main): rover count, tuning-map subset, comm model obs layout."""
+    if ov.get("num_agents"):
+        config["num_agents"] = ov["num_agents"]
+    if ov.get("max_maps"):
+        config["mpc_tuning"]["maps"] = config["mpc_tuning"]["maps"][:ov["max_maps"]]
+    if ov.get("comm_obs_extra"):
+        config["mpc"]["lozano_obs_extra"] = ov["comm_obs_extra"]
+    return config
 
 
 def _study_paths(config, name):
@@ -80,15 +92,15 @@ def _open_study(config, name, objectives, sampler_seed):
                                directions=objective_directions(objectives))
 
 
-def _worker(config_path, name, objectives, n_trials, worker_idx):
+def _worker(config_path, name, objectives, n_trials, worker_idx, ov=None):
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    config = load_config(config_path)
+    config = _apply_overrides(load_config(config_path), ov or {})
     episodes, settings = build_episodes(config)
     tcfg = config["mpc_tuning"]
     space = tcfg["space"]
     base_cfg = dict(config["mpc"])
     radio_cache = {}
-    comm_model = _load_tuning_comm_model(config, tcfg, episodes, settings)
+    comm_model = _load_tuning_comm_model(config, tcfg, episodes, settings, ov)
     study = _open_study(config, name, objectives, sampler_seed=1000 + worker_idx)
 
     def objective(trial):
@@ -184,9 +196,21 @@ def main():
     p.add_argument("--config", type=str, default=DEFAULT_CONFIG_PATH)
     p.add_argument("--report-only", action="store_true")
     p.add_argument("--show", action="store_true", help="Also open the Pareto plot in a window")
+    p.add_argument("--enqueue", type=str, default=None,
+                   help="Params yaml (e.g. a previous Pareto trial) to enqueue as an extra first trial")
+    p.add_argument("--num-agents", type=int, default=None, help="Override config num_agents")
+    p.add_argument("--max-maps", type=int, default=None, help="Tune on the first N tuning maps only")
+    p.add_argument("--comm-checkpoint", type=str, default=None,
+                   help="Lozano DQN checkpoint for w_comm_info (overrides mpc_tuning.comm_info_checkpoint)")
+    p.add_argument("--comm-model-name", type=str, default=None,
+                   help="Registry model of that checkpoint, e.g. lozano_dqn_holdhead_linkaware")
+    p.add_argument("--comm-obs-extra", type=str, default=None,
+                   help="Obs layout the checkpoint expects (e.g. linkaware); sets mpc.lozano_obs_extra")
     args = p.parse_args()
+    ov = {"num_agents": args.num_agents, "max_maps": args.max_maps, "comm_checkpoint": args.comm_checkpoint,
+          "comm_model_name": args.comm_model_name, "comm_obs_extra": args.comm_obs_extra}
 
-    config = load_config(args.config)
+    config = _apply_overrides(load_config(args.config), ov)
     tcfg = config["mpc_tuning"]
     objectives = args.objectives.split(",") if args.objectives else tcfg["objectives"]
     objective_directions(objectives)
@@ -202,14 +226,22 @@ def main():
             baseline = {k: config["mpc"][k] for k in tcfg["space"] if k in config["mpc"]}
             study.enqueue_trial(baseline)
             print(f"Enqueued current mpc: config as trial 0: {baseline}")
+            if args.enqueue:
+                import yaml
+                with open(args.enqueue) as fh:
+                    prev = yaml.safe_load(fh)
+                prev = prev.get("mpc", prev)
+                prev = {k: v for k, v in prev.items() if k in tcfg["space"]}
+                study.enqueue_trial(prev)
+                print(f"Enqueued {args.enqueue}: {prev}")
 
         share = [n_trials // args.workers + (1 if i < n_trials % args.workers else 0)
                  for i in range(args.workers)]
         if args.workers == 1:
-            _worker(args.config, args.name, objectives, share[0], 0)
+            _worker(args.config, args.name, objectives, share[0], 0, ov)
         else:
             ctx = mp.get_context("spawn")
-            procs = [ctx.Process(target=_worker, args=(args.config, args.name, objectives, s, i))
+            procs = [ctx.Process(target=_worker, args=(args.config, args.name, objectives, s, i, ov))
                      for i, s in enumerate(share) if s > 0]
             for pr in procs:
                 pr.start()

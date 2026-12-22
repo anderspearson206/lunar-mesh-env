@@ -52,7 +52,23 @@ METRICS = {
     "scripted_reach_frac":        (True,  "fraction of scripted-rover steps with a path to the BS (direct or multi-hop via peers); nan without scripted rovers"),
     "wall_ms_per_step":           (False, "action_fn wall time per env step (ms, all rovers)"),
 }
-TIMING_COLUMNS = ["wall_ms_per_step"]   # machine-dependent; excluded from determinism checks
+# Routing oracle (lunar_mesh_env/flow_oracle.py), filled only when benchmark.oracle.enabled.
+# Kept out of METRICS so tuning code and oracle-free runs are unchanged.
+ORACLE_METRICS = {
+    "oracle_ub_fd":               (None,  "routing upper bound given these trajectories: TTL-enforced max-flow, full duplex"),
+    "oracle_ub_airtime":          (None,  "same, one radio per rover (bounds single-edge/airtime routing, not epidemic)"),
+    "oracle_ub_nottl":            (None,  "same, TTL ignored (exact integral max-flow)"),
+    "oracle_bs_cap":              (None,  "trivial cut: total uplink capacity over the episode (packets)"),
+    "oracle_cut_bs_frac":         (None,  "share of the TTL-free min cut made of BS uplink edges"),
+    "oracle_cut_supply_frac":     (None,  "share of the TTL-free min cut made of supply (generation) edges"),
+    "oracle_min_mean_delay":      (None,  "min mean delay (steps) among max flows (only with the 'delay' mode)"),
+    "routing_efficiency":         (True,  "unique_packets / oracle_ub_fd"),
+    "routing_efficiency_airtime": (True,  "unique_packets / oracle_ub_airtime"),
+    "late_deliveries":            (False, "unique packets delivered after gen_step + TTL (env head-only expiry quirk)"),
+    "max_delay_steps":            (None,  "largest generation-to-delivery delay of any delivered packet (steps)"),
+    "oracle_solve_s":             (None,  "oracle wall time per episode (s)"),
+}
+TIMING_COLUMNS = ["wall_ms_per_step", "oracle_solve_s"]   # machine-dependent; excluded from determinism checks
 ID_COLUMNS = ["algorithm", "map_name", "seed", "steps_run"]
 
 
@@ -91,7 +107,7 @@ def resolve_scenario(config, split="test", smoke=False, steps=None, seeds_per_ma
         # A scenario YAML (conf/scenarios/*.yaml) fixes the map, rover count and BS position
         # and supplies scripted routes; explicit num_agents / bs_pos arguments still win.
         scn = load_scenario(scenario_file)
-        maps = [scn["map"]]
+        maps = [scn["map"]] if scn.get("map") else maps   # map-free scenario: keep the split's maps
         num_agents = num_agents if num_agents is not None else scn["num_agents"]
         bs_pos = bs_pos if bs_pos is not None else scn["bs_pos"]
         min_dbm_threshold = min_dbm_threshold if min_dbm_threshold is not None else scn["min_dbm_threshold"]
@@ -195,11 +211,13 @@ def _bs_reachable(env):
     return reach
 
 
-def run_episode(env, action_fn, steps, seed):
+def run_episode(env, action_fn, steps, seed, recorder=None):
     """Run one episode and return its metrics dict. No snapshots are kept. goals_completed
     and path efficiency count only planned rovers: a scripted rover's goals just follow
-    from its route length and speed."""
+    from its route length and speed. recorder: optional flow_oracle.TraceRecorder."""
     env.reset(seed=seed)
+    if recorder is not None:
+        recorder.on_reset(env)
     bs = env.base_station
     ref_len = _reference_lengths(env)
     first_goal_dist = {}
@@ -219,6 +237,8 @@ def run_episode(env, action_fn, steps, seed):
 
         _, _, terms, truncs, _ = env.step(actions)
         steps_run += 1
+        if recorder is not None:
+            recorder.on_step(env)
 
         for aid, act in actions.items():
             cmd = act[0] if hasattr(act, "__len__") else act
@@ -281,8 +301,31 @@ def run_episode(env, action_fn, steps, seed):
 # Full run
 # ---------------------------------------------------------------------------
 
+def oracle_columns(env, recorder, radio_model, unique, oracle_cfg, map_name, seed, trace_dir=None,
+                   trace_name=None):
+    """Routing-oracle columns for one finished episode (see lunar_mesh_env/flow_oracle.py)."""
+    from lunar_mesh_env.flow_oracle import run_oracle
+    trace = recorder.trace(map_name, seed)
+    if trace_dir and oracle_cfg.get("save_traces", True):
+        os.makedirs(trace_dir, exist_ok=True)
+        trace.save_npz(os.path.join(trace_dir, f"{trace_name}.npz"))
+    t0 = time.perf_counter()
+    cols = run_oracle(trace, radio_model, modes=tuple(oracle_cfg.get("modes", ("nottl", "fd", "airtime"))))
+    cols["oracle_solve_s"] = time.perf_counter() - t0
+    nan = float("nan")
+    for k in ORACLE_METRICS:
+        cols.setdefault(k, nan)
+    fd, air = cols["oracle_ub_fd"], cols["oracle_ub_airtime"]
+    cols["routing_efficiency"] = unique / fd if fd and not math.isnan(fd) else nan
+    cols["routing_efficiency_airtime"] = unique / air if air and not math.isnan(air) else nan
+    delays = [m["delay_steps"] for m in env.base_station.delivered_metrics]
+    cols["late_deliveries"] = sum(d > env.PACKET_TTL for d in delays)
+    cols["max_delay_steps"] = float(max(delays)) if delays else nan
+    return {k: cols[k] for k in ORACLE_METRICS}
+
+
 def run_benchmark(scenario, specs, astar_cfg=None, mpc_cfg=None, astar_tuned_cfg=None,
-                  log=print, on_map_done=None):
+                  log=print, on_map_done=None, oracle_cfg=None, run_dir=None):
     """Map-outer loop: for each map, run every algorithm on every seed, then release
     the map's radio model so only one 8.6 GB lookup file is hot at a time.
     Returns (rows, algorithms)."""
@@ -331,10 +374,14 @@ def run_benchmark(scenario, specs, astar_cfg=None, mpc_cfg=None, astar_tuned_cfg
     assert len(set(names)) == len(names), f"duplicate algorithm names: {names}"
 
     rows = []
+    only = scenario.get("only_maps")
     for mi, map_name in enumerate(maps):
+        if only and map_name not in only:
+            continue  # keep mi = index in the full map list so episode seeds match full runs
         radio_model = build_radio_model(np.load(hm_path(map_name)), lookup_maps_path(map_name))
-        if env_scn.get("low_rate_mbps"):
-            radio_model.set_low_rate(env_scn["low_rate_mbps"], scenario["min_dbm_threshold"] or -82.0)
+        low_rate = env_scn.get("low_rate_mbps") or scenario.get("low_rate_mbps")
+        if low_rate:
+            radio_model.set_low_rate(low_rate, scenario["min_dbm_threshold"] or -82.0)
         for alg in algorithms:
             for base_seed in seeds:
                 seed = episode_seed(base_seed, mi)
@@ -342,10 +389,22 @@ def run_benchmark(scenario, specs, astar_cfg=None, mpc_cfg=None, astar_tuned_cfg
                                routing=alg.routing_override, radio_bias=alg.radio_bias,
                                radio_aware=alg.radio_aware, obs_extra=alg.obs_extra)
                 t0 = time.perf_counter()
-                metrics = run_episode(env, alg.make_action_fn(), scenario["steps"], seed)
+                recorder = None
+                if oracle_cfg and oracle_cfg.get("enabled"):
+                    from lunar_mesh_env.flow_oracle import TraceRecorder
+                    recorder = TraceRecorder()
+                metrics = run_episode(env, alg.make_action_fn(), scenario["steps"], seed, recorder=recorder)
+                extra = ""
+                if recorder is not None:
+                    metrics.update(oracle_columns(
+                        env, recorder, radio_model, metrics["unique_packets"], oracle_cfg, map_name, seed,
+                        trace_dir=os.path.join(run_dir, "traces") if run_dir else None,
+                        trace_name=f"{alg.name.replace(':', '_').replace('/', '_')}__{map_name}__{seed}"))
+                    extra = (f" oracle_fd={metrics['oracle_ub_fd']:.0f} "
+                             f"eff={metrics['routing_efficiency']:.3f}")
                 rows.append({"algorithm": alg.name, "map_name": map_name, "seed": seed, **metrics})
                 log(f"[{mi + 1}/{len(maps)}] {map_name} seed={seed} {alg.name}: "
-                    f"goals={metrics['goals_completed']} packets={metrics['unique_packets']} "
+                    f"goals={metrics['goals_completed']} packets={metrics['unique_packets']}{extra} "
                     f"({time.perf_counter() - t0:.1f}s)")
         del radio_model
         if on_map_done:
@@ -358,12 +417,14 @@ def run_benchmark(scenario, specs, astar_cfg=None, mpc_cfg=None, astar_tuned_cfg
 # ---------------------------------------------------------------------------
 
 def write_episodes(rows, path):
-    cols = ID_COLUMNS + list(METRICS)
+    cols = ID_COLUMNS + list(METRICS) + [m for m in ORACLE_METRICS if any(m in r for r in rows)]
+    nan = float("nan")
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in rows:
-            w.writerow({c: repr(r[c]) if isinstance(r[c], float) else r[c] for c in cols})
+            vals = {c: r.get(c, nan) for c in cols}
+            w.writerow({c: repr(v) if isinstance(v, float) else v for c, v in vals.items()})
 
 
 def read_episodes(path):
@@ -374,6 +435,9 @@ def read_episodes(path):
                    "steps_run": int(r["steps_run"])}
             for m in METRICS:
                 out[m] = float(r.get(m, "nan"))     # columns added after a run was recorded read as nan
+            for m in ORACLE_METRICS:
+                if m in r:
+                    out[m] = float(r[m])
             rows.append(out)
     return rows
 
@@ -537,6 +601,8 @@ def build_report(rows, meta):
         out.append(_table(["algorithm", "metric", "n maps", "mean diff", "95% CI", "higher/tie/lower", "Wilcoxon p"], body))
         out.append("")
 
+    out += _oracle_section(rows, algs, excluded)
+
     out.append("## Worst episodes (lowest value, per headline metric)")
     for a in algs:
         for metric in HEADLINE:
@@ -546,6 +612,40 @@ def build_report(rows, meta):
                 out.append(f"- {r['map_name']} seed {r['seed']}: {r[metric]:g} — `{debug_command(r, a, sc)}`")
     out.append("")
     return "\n".join(out)
+
+
+def _oracle_section(rows, algs, excluded):
+    """Routing-oracle aggregate, present only when episodes carry oracle columns."""
+    if not any("oracle_ub_fd" in r for r in rows):
+        return []
+    out = ["## Routing oracle (max-flow over the time-expanded contact graph)", "",
+           "Upper bound on unique packets that ANY router could deliver from each method's own "
+           "trajectories (lunar_mesh_env/flow_oracle.py, docs/flow_oracle.md). It bounds routing "
+           "given trajectories; the joint trajectory+routing optimum is intractable and is not "
+           "bounded here. `oracle_ub_fd` bounds every method (incl. epidemic); `oracle_ub_airtime` "
+           "(one radio per rover) bounds single-edge methods only. Efficiency = unique_packets / bound.",
+           ""]
+    body = []
+    for a in algs:
+        cells = [a["name"]]
+        for metric in ["unique_packets", "oracle_ub_fd", "routing_efficiency", "oracle_ub_airtime",
+                       "routing_efficiency_airtime", "oracle_ub_nottl", "oracle_cut_bs_frac",
+                       "late_deliveries"]:
+            pm = _per_map_means([r for r in rows if metric in r], a["name"], metric, excluded(a))
+            v = np.array(list(pm.values()))
+            if not len(v):
+                cells.append("n/a")
+                continue
+            lo, hi = _bootstrap_ci(v)
+            cells.append(f"{_fmt(v.mean(), 3)} [{_fmt(lo, 3)}, {_fmt(hi, 3)}]")
+        viol = sum(1 for r in rows if r["algorithm"] == a["name"] and "oracle_ub_fd" in r
+                   and r["unique_packets"] > r["oracle_ub_fd"] + 1e-6)
+        cells.append(str(viol))
+        body.append(cells)
+    out.append(_table(["algorithm", "unique", "UB fd", "eff fd", "UB airtime", "eff airtime",
+                       "UB no-TTL", "BS share of min cut", "late deliveries", "episodes > UB fd"], body))
+    out.append("")
+    return out
 
 
 def save_run(run_dir, rows, meta):

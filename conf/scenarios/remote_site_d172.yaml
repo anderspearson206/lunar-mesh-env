@@ -1,0 +1,17 @@
+# Remote-site relay scenario, map-free (runs on the split's hm_* maps). BS fixed at the left
+# edge; 4 workers do goals in a 56x64 px site whose centre is 172 px from the BS; 3 goal-free
+# relays start next to the BS. Median link range at -82 dBm on these maps is ~56 px, so the
+# site needs a multi-hop bridge. Run with "site:<mode>" specs (lunar_mesh_env/site_relay.py).
+num_agents: 7
+bs_pos: [32, 128]
+ttl: 5
+min_dbm_threshold: -82.0
+relay_agents: [rover_4, rover_5, rover_6]
+agent_sectors:
+  rover_0: [176, 232, 96, 160]
+  rover_1: [176, 232, 96, 160]
+  rover_2: [176, 232, 96, 160]
+  rover_3: [176, 232, 96, 160]
+  rover_4: [24, 44, 118, 138]
+  rover_5: [24, 44, 118, 138]
+  rover_6: [24, 44, 118, 138]

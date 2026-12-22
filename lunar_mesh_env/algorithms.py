@@ -18,7 +18,7 @@ import yaml
 
 from lunar_mesh_env import LunarRoverMeshEnv, RadioMapModelNN
 from lunar_mesh_env.marl_env_nav_only_epidemic import LunarRoverMeshNavOnlyEpidemicEnv
-from lunar_mesh_env.marl_env_lozano import LunarRoverMeshLozanoEnv
+from lunar_mesh_env.marl_env_lozano import LunarRoverMeshLozanoEnv, LunarRoverMeshLozanoLatticeEnv
 from lunar_mesh_env.marl_env_lozano_rl_nav import LunarRoverMeshLozanoRLNavEnv
 from lunar_mesh_env.radio_model_lookup import RadioMapModelLookup
 from lunar_mesh_env.pathfinding import a_star_search, a_star_search_rm
@@ -108,11 +108,24 @@ def _model_registry():
         "lozano_dqn_linkaware": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
         "lozano_dqn_lookahead": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
         "lozano_dqn_peerlookahead": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {}, "dqn"),
+        # State-dependent hold score (train_dqn_lozano.py --hold-head); the suffix keeps
+        # obs_extra_for_model() working.
+        "lozano_dqn_holdhead_linkaware": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
+        "lozano_dqn_holdhead_peerlookahead": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
+        # linkaware with one slot swapped (marl_env_lozano_common._build_graph_obs_linkaware).
+        "lozano_dqn_holdhead_linkttl": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
+        "lozano_dqn_holdhead_linkedge": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
+        "lozano_dqn_holdhead_pathttl": (LunarRoverMeshLozanoEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
+        # Same model, trained/benchmarked under radio-map lattice A* (c=80) navigation.
+        "lozano_dqn_lat_holdhead_linkaware": (LunarRoverMeshLozanoLatticeEnv, "mlp_gat_lozano_model", TorchMLPGATLozanoModel, {"hold_head": True}, "dqn"),
     }
 
 
 MODEL_CHOICES = ["mlp", "nav_only_epidemic", "lozano_rl_nav", "lozano_dqn", "lozano_dqn_noradio",
-                 "lozano_dqn_linkaware", "lozano_dqn_lookahead", "lozano_dqn_peerlookahead"]
+                 "lozano_dqn_linkaware", "lozano_dqn_lookahead", "lozano_dqn_peerlookahead",
+                 "lozano_dqn_holdhead_linkaware", "lozano_dqn_holdhead_peerlookahead",
+                 "lozano_dqn_holdhead_linkttl", "lozano_dqn_holdhead_linkedge",
+                 "lozano_dqn_holdhead_pathttl", "lozano_dqn_lat_holdhead_linkaware"]
 
 
 def load_config(path=DEFAULT_CONFIG_PATH):
@@ -216,14 +229,14 @@ def make_astar_action_fn(astar_cfg=DEFAULT_ASTAR_CFG):
     return action_fn
 
 
-def load_comm_info_model(checkpoint, probe_env_fn):
+def load_comm_info_model(checkpoint, probe_env_fn, model_name="lozano_dqn"):
     """One-time load of the trained Lozano GAT-DQN policy's model, for MPPIPlanner's
     optional w_comm_info term. Reuses load_policy's existing DQN-checkpoint path
     (heavyweight — spins up Ray, builds a full DQN Algorithm just to reach the
     policy). Callers MUST load this once per process/run and share the returned
     object across every MPPIPlanner instance (see make_mpc_action_fn) — reloading it
     per rover or per episode would add minutes of pure overhead to a benchmark run."""
-    policy = load_policy(checkpoint, "lozano_dqn", lambda: probe_env_fn(LunarRoverMeshLozanoEnv))
+    policy = load_policy(checkpoint, model_name, lambda: probe_env_fn(LunarRoverMeshLozanoEnv))
     model = policy.model
     model.eval()
     return model
@@ -258,6 +271,9 @@ def make_mpc_action_fn(mpc_cfg=None, probe_env_fn=None, comm_model=None):
     # lozano_obs_extra / _build_comm_info_graph_batch). None (default) = the
     # position-based layout every comm_model here has always used.
     lozano_obs_extra = mpc_cfg.pop("lozano_obs_extra", None)
+    # Registry key of the comm checkpoint's model (custom_model_config, e.g. hold_head)
+    # -- a hold-head checkpoint does not restore into the default "lozano_dqn" model.
+    comm_model_name = mpc_cfg.pop("comm_model_name", "lozano_dqn")
     # Learned terminal value (lunar_mesh_env/value_fn.py). value_fn_path is consumed
     # here (loaded once per closure); w_value stays in mpc_cfg as a planner kwarg.
     value_fn_path = mpc_cfg.pop("value_fn_path", None)
@@ -282,8 +298,12 @@ def make_mpc_action_fn(mpc_cfg=None, probe_env_fn=None, comm_model=None):
                      f"{LATEST_LOZANO_DQN_CHECKPOINT_FILE} is missing — w_comm_info disabled.")
             else:
                 try:
-                    comm_model = load_comm_info_model(ckpt, probe_env_fn)
+                    comm_model = load_comm_info_model(ckpt, probe_env_fn, comm_model_name)
                 except Exception as e:
+                    # With use_lozano_routing the model IS the routing policy: without
+                    # it every rover would silently hold everything, so fail loudly.
+                    if use_lozano_routing:
+                        raise
                     print(f"Warning: failed to load comm-info model from {ckpt} ({e}) — "
                          "w_comm_info disabled.")
 
@@ -536,7 +556,7 @@ def build_env(map_name, radio_model, env_cls, num_agents=DEFAULT_NUM_AGENTS, *,
     # packet_mode="rate" for every algorithm (the mode policies train in): the default
     # "boolean" mode generates ~40x less traffic, so packet metrics would not be comparable.
     extra_kwargs = {}
-    if env_cls is LunarRoverMeshLozanoEnv:
+    if env_cls in (LunarRoverMeshLozanoEnv, LunarRoverMeshLozanoLatticeEnv):
         # The DDQN comm policy IS the routing decision (single edge per step) — the
         # epidemic/spray_and_wait auto-router must stay off, or the two would both try
         # to move the same packets. action_type="discrete" matches how it was trained
@@ -729,6 +749,12 @@ def obs_extra_for_model(model):
     model = str(model)
     if model.endswith("_linkaware"):
         return "linkaware"
+    if model.endswith("_linkttl"):
+        return "linkttl"
+    if model.endswith("_linkedge"):
+        return "linkedge"
+    if model.endswith("_pathttl"):
+        return "pathttl"
     if model.endswith("_lookahead"):
         return "lookahead"
     if model.endswith("_peerlookahead"):
@@ -826,6 +852,82 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
     if spec == "mpc":
         return Algorithm("mpc", "MPC (MPPI)", LunarRoverMeshEnv,
                          lambda: make_mpc_action_fn(mpc_cfg, probe_env_fn=probe_env_fn))
+    if isinstance(spec, str) and spec.startswith("mpc_plan:"):
+        # "mpc_plan:c=<c>[:h=][:dw=][:ex=][:wb=][:dm=][:ss=1]" — lattice-A* plan + backlog-aware
+        # dwell / out-and-back candidates (ctg.PlanMPC).
+        from lunar_mesh_env.ctg import make_mpc_plan_action_fn
+        toks = spec.split(":")[1:]
+        opts = {k: float(v) for k, v in (t.split("=") for t in toks)}
+        keys = {"c": "c", "h": "horizon", "dw": "max_dwell", "ex": "max_exc", "wb": "w_backlog",
+                "dm": "dev_margin", "ss": "steady", "mesh": "mesh"}
+        cfg = {keys[k]: (int(v) if k in ("h", "dw", "ex", "ss", "mesh") else v) for k, v in opts.items()}
+        name = "mpc_plan_" + "_".join(t.replace("=", "") for t in toks)
+        return Algorithm(name, f"Plan-anchored MPC (c={opts['c']:g})", LunarRoverMeshEnv,
+                         lambda: make_mpc_plan_action_fn(cfg))
+    if isinstance(spec, str) and spec.startswith("astar_lat_gnn:"):
+        # "astar_lat_gnn:c=<c>[:ckpt=<path>][:collect=<dir>][:beta=<p>][:tag=<name>]" — lattice A*
+        # navigation + GNN-LSTM router imitating the k=5 LP router (gnn_router.py).
+        from lunar_mesh_env.ctg import make_astar_lattice_gnn_action_fn
+        opts = dict(t.split("=", 1) for t in spec.split(":")[1:])
+        cval = float(opts["c"])
+        ckpt, collect = opts.get("ckpt"), opts.get("collect")
+        beta = float(opts["beta"]) if "beta" in opts else None
+        tag = opts.get("tag") or (os.path.splitext(os.path.basename(ckpt))[0] if ckpt else "lp")
+        fill = bool(int(opts.get("fill", 0)))      # top up each BS link to capacity after the policy
+        return Algorithm(f"astar_lat_c{cval:g}_gnn_{tag}" + (f"_b{beta:g}" if beta is not None else "") + ("_fill" if fill else ""),
+                         f"Lattice A* (c={cval:g}) + GNN-LSTM routing ({tag})", LunarRoverMeshEnv,
+                         lambda: make_astar_lattice_gnn_action_fn(cval, ckpt, collect, beta, fill_bs=fill),
+                         routing_override="lp")
+    if isinstance(spec, str) and spec.startswith("astar_lat_lp:"):
+        # "astar_lat_lp:c=<c>:k=<k>[:air=1][:cap=map|pl|plf]" — lattice A* navigation + receding-horizon LP routing
+        # (lp_router.py) with k steps of plan-predicted links; air=1 = one radio per rover.
+        from lunar_mesh_env.ctg import make_astar_lattice_lp_action_fn
+        opts = dict(t.split("=") for t in spec.split(":")[1:])
+        cval, kval, air = float(opts["c"]), int(opts.get("k", 0)), bool(int(opts.get("air", 0)))
+        cap = opts.get("cap", "map")   # map | pl (path loss, no map/measurement) | plf (measured now + path loss)
+        return Algorithm(f"astar_lat_c{cval:g}_lp_k{kval}" + ("_air" if air else "") + ("" if cap == "map" else f"_{cap}"),
+                         f"Lattice A* (c={cval:g}) + LP routing (k={kval}{', one radio' if air else ''}, caps={cap})",
+                         LunarRoverMeshEnv, lambda: make_astar_lattice_lp_action_fn(cval, kval, air, cap),
+                         routing_override="lp")
+    if isinstance(spec, str) and spec.startswith("astar_lat:"):
+        # "astar_lat:c=<c>" — exact A* over the env's 4 px moves on the steady-state ctg cost.
+        from lunar_mesh_env.ctg import make_astar_lattice_action_fn
+        # "astar_lat:c=<c>:noradio=1" — same planner with the radio-map loss term removed.
+        # "astar_lat:c=<c>:route=spray" — same navigation, spray-and-wait routing (--spray-copies).
+        kv = dict(t.split("=", 1) for t in spec.split(":")[1:])
+        cval, nr = float(kv["c"]), kv.get("noradio", "0") == "1"
+        spray = kv.get("route", "epidemic") == "spray"
+        return Algorithm(f"astar_lat_c{cval:g}" + ("_noradio" if nr else "") + ("_spray" if spray else ""),
+                         f"Lattice A* on cost-to-go (c={cval:g}{', no radio' if nr else ''})" + (" + Spray-and-Wait" if spray else ""),
+                         LunarRoverMeshEnv, lambda: make_astar_lattice_action_fn(cval, nr),
+                         routing_override="spray_and_wait" if spray else None)
+    if isinstance(spec, str) and (spec.startswith("astar_ctg:") or spec.startswith("mpc_ctg:")):
+        # "astar_ctg:c=<c>" / "mpc_ctg:c=<c>[:h=..][:T=..][:sig=..][:n=..][:wb=..]" — shared
+        # cost-to-go objective (ctg.py): c = packet value of one step of travel time.
+        from lunar_mesh_env.ctg import make_astar_ctg_action_fn, make_mpc_ctg_action_fn
+        kind, *toks = spec.split(":")
+        opts = {k: float(v) for k, v in (t.split("=") for t in toks)}
+        name = kind + "_" + "_".join(t.replace("=", "") for t in toks)
+        if kind == "astar_ctg":
+            return Algorithm(name, f"A* on cost-to-go (c={opts['c']:g})", LunarRoverMeshEnv,
+                             lambda: make_astar_ctg_action_fn(opts["c"]))
+        keys = {"c": "c", "h": "horizon", "T": "temperature", "sig": "noise_sigma",
+                "n": "num_samples", "wb": "w_backlog", "greedy": "greedy", "ss": "steady", "lat": "lat", "dm": "dev_margin"}
+        cfg = {keys[k]: (int(v) if k in ("h", "n", "greedy", "ss", "lat") else v) for k, v in opts.items()}
+        return Algorithm(name, f"MPC on cost-to-go (c={opts['c']:g})", LunarRoverMeshEnv,
+                         lambda: make_mpc_ctg_action_fn(cfg))
+    if isinstance(spec, str) and spec.startswith("site:"):
+        # "site:<mode>[:rw=<radio_weight>]" — remote-site scenario: workers drive with A*
+        # (tuned radio_weight unless rw= is given), relays follow <mode> (site_relay.py).
+        from lunar_mesh_env.site_relay import make_site_action_fn
+        toks = spec.split(":")[1:]
+        mode, opts = toks[0], dict(t.split("=") for t in toks[1:])
+        wcfg = {**DEFAULT_ASTAR_CFG, **(astar_tuned_cfg or {})}
+        if "rw" in opts:
+            wcfg["radio_weight"] = float(opts["rw"])
+        name = "site_" + "_".join(t.replace("=", "") for t in toks)
+        return Algorithm(name, f"Remote site: A* workers + relays [{mode}]", LunarRoverMeshEnv,
+                         lambda: make_site_action_fn(make_astar_action_fn(wcfg), mpc_cfg, mode))
     if spec == "relay" or (isinstance(spec, str) and spec.startswith("relay:")):
         return _relay_algorithm(spec, mpc_cfg)
     if isinstance(spec, str) and spec.startswith("relay_fixed:"):
@@ -1008,8 +1110,56 @@ def get_algorithm(spec, astar_cfg=None, astar_tuned_cfg=None, mpc_cfg=None, prob
                          env_cls, lambda: make_policy_action_fn(policy), checkpoint, model,
                          radio_bias=tuned_cfg.get("radio_weight", 0.0),
                          radio_aware=True, obs_extra="linkaware")
+    if isinstance(spec, str) and spec.startswith("mpc_dqn:"):
+        # "mpc_dqn:<model>:<checkpoint>:<w_value>[:<value_fn .npz>[:<tag>]]" -- MPC
+        # navigation with any Lozano DQN checkpoint as the single-edge comm policy
+        # (registry key <model> sets its custom_model_config, e.g. hold_head), plus the
+        # learned terminal value when w_value > 0. The pointer-file specs above
+        # (mpc_linkaware*, mpc_linkaware_value) only load hold-head-free checkpoints.
+        parts = spec.split(":")
+        model, ckpt, w_str = parts[1], parts[2], parts[3]
+        vf_path = parts[4] if len(parts) > 4 and parts[4] else None
+        tag = parts[5] if len(parts) > 5 else ""
+        obs_extra = obs_extra_for_model(model)
+        if obs_extra not in (None, "linkaware"):
+            raise ValueError(f"mpc_dqn: MPPIPlanner builds only the linkaware/position layouts, not {obs_extra!r}")
+        cfg = {**(mpc_cfg or {}), "use_lozano_routing": True, "comm_info_checkpoint": ckpt,
+               "comm_model_name": model, "lozano_obs_extra": obs_extra}
+        name = f"mpc_dqn_{model}"
+        if float(w_str) > 0:
+            if not vf_path:
+                raise ValueError("mpc_dqn: w_value > 0 needs a value_fn path")
+            cfg.update({"w_value": float(w_str), "value_fn_path": vf_path})
+            name += f"_value_w{w_str}"
+        if tag:
+            name += f"_{tag}"
+        ckpt_name = os.path.basename(os.path.normpath(ckpt))
+        return Algorithm(name, f"MPC (tuned) + {model} routing [{ckpt_name}]"
+                         + (f" + learned terminal value (w={w_str})" if float(w_str) > 0 else ""),
+                         LunarRoverMeshEnv, lambda: make_mpc_action_fn(cfg, probe_env_fn=probe_env_fn))
+    if isinstance(spec, str) and spec.startswith("astar_tuned_dqn:"):
+        # "astar_tuned_dqn:<model>:<checkpoint>[:<tag>]" -- tuned-radio_weight A*
+        # navigation + any Lozano DQN checkpoint (the generic form of
+        # astar_tuned_dqn_linkaware*, which read fixed pointer files).
+        parts = spec.split(":")
+        model, checkpoint = parts[1], parts[2]
+        tag = parts[3] if len(parts) > 3 else ""
+        env_cls = _model_registry()[model][0]
+        policy = load_policy(checkpoint, model, lambda: probe_env_fn(env_cls))
+        tuned_cfg = {**DEFAULT_ASTAR_CFG, **(astar_tuned_cfg or {})}
+        ckpt_name = os.path.basename(os.path.normpath(checkpoint))
+        return Algorithm(f"astar_tuned_dqn_{model}" + (f"_{tag}" if tag else ""),
+                         f"A* (tuned radio_weight) + {model} [{ckpt_name}]",
+                         env_cls, lambda: make_policy_action_fn(policy), checkpoint, model,
+                         radio_bias=tuned_cfg.get("radio_weight", 0.0),
+                         radio_aware=model_is_radio_aware(model), obs_extra=obs_extra_for_model(model))
     if spec == "random":
         return Algorithm("random", "Random", LunarRoverMeshEnv, make_random_action_fn)
+    if isinstance(spec, str) and spec.startswith("lozano_scripted_lat:"):
+        # Same scripted single-edge rules, under radio-map lattice A* (c=80) navigation.
+        mode = spec.split(":", 1)[1]
+        return Algorithm(f"lozano_scripted_lat_{mode}", f"Lattice A* (c=80) + Lozano single-edge, scripted ({mode})",
+                         LunarRoverMeshLozanoLatticeEnv, lambda: make_lozano_scripted_action_fn(mode))
     if isinstance(spec, str) and spec.startswith("lozano_scripted:"):
         # Same env, plain A* nav and single-edge comm semantics as the Lozano DQN rows;
         # only the edge choice is scripted. See make_lozano_scripted_action_fn.

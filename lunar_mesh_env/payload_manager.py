@@ -107,15 +107,21 @@ class PayloadManager:
                 target.receive_packet(packet)
                 
     def drop_expired_packets(self, current_step):
-        while len(self.buffer) > 0:
-            packet = self.buffer[0]
+        """Drop every expired packet, wherever it sits in the buffer (FIFO order kept).
+        The buffer is NOT sorted by gen_step: relayed copies are appended behind newer
+        local packets, so stopping at the first unexpired head (the old behaviour) let
+        old copies outlive their TTL and be delivered up to ~30 steps late at TTL 5."""
+        if not any(current_step - p.gen_step > p.time_to_live for p in self.buffer):
+            return
+        keep = deque()
+        for packet in self.buffer:
             if current_step - packet.gen_step > packet.time_to_live:
-                self.buffer.popleft()
                 self._ids.discard(packet.packet_id)
                 self.payload_size -= packet.size
                 self.num_expired += 1
             else:
-                break
+                keep.append(packet)
+        self.buffer = keep
 
     def receive_packet(self, packet:Packet):
         # don't accept duplicates

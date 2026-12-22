@@ -784,6 +784,10 @@ class LunarRoverMeshEnv(ParallelEnv):
         neighbors exchanges packets directly via payload_manager, and every agent
         connected to the BS delivers its full buffer.
         """
+        if self.routing_protocol == 'lp':
+            # Receding-horizon LP router (lp_router.py), attached by the algorithm's action_fn.
+            self.lp_router.route(self, rewards)
+            return
         active = [self.agent_map[aid] for aid in self.agents
                   if self.agent_map[aid].energy > 0]
 

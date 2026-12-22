@@ -15,9 +15,13 @@ from lunar_mesh_env.mpc_planner import MPPIPlanner, _COMM_INFO_NEG_INF_FLOOR
 
 
 def test_comm_info_disabled_by_default(config):
-    assert config["mpc"]["w_comm_info"] == 0.0
+    # Off by default means no checkpoint: comm_info_checkpoint=null forces the signal off
+    # regardless of w_comm_info (make_mpc_action_fn only loads a model when a checkpoint is
+    # set), so a nonzero tuned w_comm_info in mpc.yaml is fine and is not checked here.
     assert config["mpc"].get("comm_info_checkpoint") is None
     assert config["mpc"]["use_lozano_routing"] is False
+    fn = make_mpc_action_fn(dict(config["mpc"]))
+    assert fn is not None
 
 
 def test_pick_comm_edge_holds_when_no_comm_model():
